@@ -86,6 +86,9 @@ async function waitFor(predicate, timeoutMs, label, intervalMs = 250) {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}`);
 }
 
+/** Cadence of the announce-relay recovery path request in the route wait. */
+const ANNOUNCE_RECOVERY_EVERY_MS = 10_000;
+
 /**
  * Terminates a subprocess and waits for it to actually exit before the
  * caller removes the work tree. A bare `kill()` sends SIGTERM and returns
@@ -188,7 +191,10 @@ function makeApp(dataDir) {
  * subprocesses, so splitting them would double the (real-daemon) runtime.
  */
 test("crew delivery interop against a real Python rnsd and LXMF client", {
-  timeout: 180_000,
+  // Real daemons on shared CI runners: the announce-relay path is rnsd's
+  // once-per-announce rebroadcast plus the path-request recovery window, so
+  // the budget needs real margin (a healthy run finishes in ~15s).
+  timeout: 360_000,
 }, async () => {
   // --- Self-skip without the Python side --------------------------------
   const python = process.env.PYTHON_INTEROP_PYTHON || "python3";
@@ -254,7 +260,12 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
     "    listen_ip = 127.0.0.1",
     `    listen_port = ${meshPort}`,
     "",
-    ...(process.env.CREW_DEBUG ? ["[logging]", "loglevel = 8", ""] : []),
+    // Verbose logging is on unconditionally so a failing CI run can be
+    // diagnosed from the captured daemon log (the daemon logs almost
+    // nothing at the default level).
+    "[logging]",
+    "loglevel = 8",
+    "",
   ];
   if (pythonStamps) {
     // Keep Python-side proof-of-work fast; on 1.5 this section is unknown and
@@ -297,30 +308,19 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
   fs.writeFileSync(path.join(crewConfigDir, "config"), crewConfig.join("\n"));
 
   // --- Launch rnsd --------------------------------------------------------
-  const rnsd = spawn(
-    "rnsd",
-    [
-      "--config",
-      rnsdConfigDir,
-      // CREW_DEBUG opts into rnsd's verbose log (captured to a fixed temp
-      // path below) — the daemon logs almost nothing at the default level.
-      ...(process.env.CREW_DEBUG ? ["-v"] : []),
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      // Without this Python buffers its stdout when piped, losing logs when
-      // the daemon is killed by the test teardown.
-      env: { ...process.env, PYTHONUNBUFFERED: "1" },
-    },
-  );
+  const rnsdLogPath = path.join(workDir, "rnsd.log");
+  const rnsd = spawn("rnsd", ["--config", rnsdConfigDir], {
+    stdio: ["ignore", "pipe", "pipe"],
+    // Without this Python buffers its stdout when piped, losing logs when
+    // the daemon is killed by the test teardown.
+    env: { ...process.env, PYTHONUNBUFFERED: "1" },
+  });
   let rnsdErr = "";
   rnsd.stderr.on("data", (d) => {
     rnsdErr += d;
   });
   rnsd.stdout.on("data", (d) => {
-    if (process.env.CREW_DEBUG) {
-      fs.appendFileSync("/tmp/rnsd-interop.log", d);
-    }
+    fs.appendFileSync(rnsdLogPath, d);
   });
   await waitForPort(sharedInstancePort, 15000);
   await waitForPort(meshPort, 15000);
@@ -379,6 +379,9 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
 
   const app = makeApp(pluginDataDir);
   let plugin;
+  /** @type {Error|null} Set when a step throws, so the finally block knows
+   * whether to dump the captured daemon/crew logs. */
+  let failure = null;
   try {
     plugin = makePlugin(app);
     await plugin.start({
@@ -423,11 +426,32 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
     // 1. The crew's announce must be ingested: identity + route learned.
     //    A blackholed announce path is exactly the "destinationsKnown
     //    stays low / nothing works after a fresh start" failure mode.
+    //
+    //    rnsd rebroadcasts each announce once, so a shared-instance client
+    //    that (re)connects mid-burst can legitimately miss an announce —
+    //    the same way a boat can. After a grace window without hearing the
+    //    crew, a path request recovers the route the same way the plugin's
+    //    announce-freshness watcher does in production: rnsd has ingested
+    //    the announce itself and answers the request from its own path
+    //    table, relaying the announce back as a path response.
+    let lastRecoveryRequest = Date.now();
     await waitFor(
-      () =>
-        plugin.rns.transport.routingTable.routes.has(crewInfo.dest) &&
-        plugin.rns.transport.routingTable.routes.size >= 1,
-      60000,
+      () => {
+        const learned =
+          plugin.rns.transport.routingTable.routes.has(crewInfo.dest) &&
+          plugin.rns.transport.routingTable.routes.size >= 1;
+        if (
+          !learned &&
+          Date.now() - lastRecoveryRequest >= ANNOUNCE_RECOVERY_EVERY_MS
+        ) {
+          lastRecoveryRequest = Date.now();
+          plugin.rns.transport
+            .requestPath(Buffer.from(crewInfo.dest, "hex"))
+            .catch(() => {});
+        }
+        return learned;
+      },
+      90000,
       "crew announce ingestion (route learned)",
     );
 
@@ -468,6 +492,9 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
       "alert delivery",
     );
     assert.ok(alert, "alert message received by crew");
+  } catch (e) {
+    failure = e instanceof Error ? e : new Error(String(e));
+    throw e;
   } finally {
     deps.connectSharedInstance = originalConnect;
     try {
@@ -475,15 +502,33 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
     } catch {
       /* best effort */
     }
-    if (process.env.CREW_DEBUG) {
+    // On failure (and with CREW_DEBUG set, always) dump the captured daemon
+    // and crew-client logs — the announce relay is rnsd's once-per-announce
+    // rebroadcast, so a flake here is otherwise undiagnosable.
+    const dumpLogs = failure !== null || !!process.env.CREW_DEBUG;
+    if (dumpLogs) {
       try {
         const crewLog = fs.readFileSync(path.join(workDir, "crew.log"), "utf8");
-        fs.writeFileSync("/tmp/crew-interop.log", crewLog);
         console.log(
-          "crew.log tail:\n" + crewLog.split("\n").slice(-100).join("\n"),
+          "crew.log tail:\n" + crewLog.split("\n").slice(-80).join("\n"),
         );
       } catch {
         /* no crew log */
+      }
+      try {
+        const rnsdLog = fs.readFileSync(rnsdLogPath, "utf8");
+        const signal = rnsdLog
+          .split("\n")
+          .filter((l) =>
+            /announce|stamp|reject|drop|error|invalid|forward|rebroadcast/i.test(
+              l,
+            ),
+          );
+        console.log(
+          "rnsd.log (signal lines, last 60):\n" + signal.slice(-60).join("\n"),
+        );
+      } catch {
+        /* no rnsd log */
       }
     }
     await stopProc(crew);

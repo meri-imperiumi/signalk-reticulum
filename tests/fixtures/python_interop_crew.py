@@ -33,12 +33,13 @@ CONFIG_DIR = sys.argv[1]
 WORK_DIR = sys.argv[2]
 
 os.makedirs(WORK_DIR, exist_ok=True)
-RNS.loglevel = RNS.LOG_DEBUG if os.environ.get("CREW_DEBUG") else RNS.LOG_CRITICAL
-if os.environ.get("CREW_DEBUG"):
-    # RNS writes logs to stdout, which would pollute the JSON line protocol —
-    # send them to a file the test dumps on failure instead.
-    RNS.logdest = RNS.LOG_FILE
-    RNS.logfile = os.path.join(WORK_DIR, "crew.log")
+# The crew client logs verbosely to a file (RNS writes logs to stdout, which
+# would pollute the JSON line protocol) so a failing test run can be
+# diagnosed from the captured log — announce validation and stamp handling
+# are invisible at the default level.
+RNS.loglevel = RNS.LOG_DEBUG
+RNS.logdest = RNS.LOG_FILE
+RNS.logfile = os.path.join(WORK_DIR, "crew.log")
 
 reticulum = RNS.Reticulum(configdir=CONFIG_DIR)
 router = LXMF.LXMRouter(storagepath=os.path.join(WORK_DIR, "crew-storage"), autopeer=False)
