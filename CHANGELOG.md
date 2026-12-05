@@ -1,6 +1,8 @@
 # Changelog
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-05
+
 ## [0.11.0] - 2026-12-05
 ### Changed
 - **Updates `@reticulum/core`, `@reticulum/lxmf`, `@reticulum/node` and `@reticulum/rfed` to 0.11.0 — two breaking changes land together.**
