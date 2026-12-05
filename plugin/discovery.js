@@ -36,22 +36,14 @@ const deps = { toHex };
 const DEFAULT_GRACE_MS = 15000;
 
 /**
- * Aspects announced by an RFed *federation node* (the relay a client subscribes
- * to and publishes through). Every rfed *client* (this plugin included, and
- * other boats) announces `rfed.delivery`, so that aspect is deliberately
- * excluded — otherwise every other boat on the channel would look like a
- * federation node. A real federation node announces one or more of these
- * server-side aspects, so matching any of them reliably identifies a node.
+ * The aspect announced by an RFed *federation node* (the relay a client
+ * subscribes to and publishes through): one `rfed.link` destination per node
+ * carries the whole v3 session (RFed §2). A v3 node announces only this
+ * single aspect, so matching it reliably identifies a node. (There is no
+ * client destination anymore — in v3 a device speaks on the node's link, it
+ * does not announce one of its own.)
  */
-const RFED_NODE_ASPECTS = [
-  "rfed.channel.subscribe",
-  "rfed.channel.unsubscribe",
-  "rfed.channel.publish",
-  "rfed.channel.pull",
-  "rfed.notify.register",
-  "rfed.notify.unregister",
-  "rfed.notify",
-];
+const RFED_NODE_ASPECTS = ["rfed.link"];
 
 /** Aspect an LXMF propagation node announces its store-and-forward service on. */
 const PROPAGATION_ASPECT = "lxmf.propagation";

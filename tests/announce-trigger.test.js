@@ -115,27 +115,6 @@ test("triggerAnnounce tolerates a NomadNet destination without an announce metho
   assert.deepEqual(lxmf.announceCalls, ["My Boat"]);
 });
 
-test("triggerAnnounce re-announces the external rfed.delivery destination", async () => {
-  const rfed = {
-    deliveryDest: {
-      announceCalls: 0,
-      async announce() {
-        this.announceCalls += 1;
-      },
-    },
-  };
-  const logs = [];
-
-  const n = await triggerAnnounce({ rfed }, (msg) => logs.push(msg));
-
-  assert.equal(n, 1, "rfed.delivery announced");
-  assert.equal(rfed.deliveryDest.announceCalls, 1);
-  assert.ok(
-    logs.some((l) => /Re-announced rfed\.delivery/.test(l)),
-    "rfed.delivery re-announce logged",
-  );
-});
-
 test("triggerAnnounce re-announces the embedded rfed federation node", async () => {
   const embeddedRfed = {
     announceCalls: 0,
@@ -177,14 +156,6 @@ test("triggerAnnounce re-announces the embedded lxmf.propagation destination", a
 test("triggerAnnounce re-announces every destination at once on a connectivity change", async () => {
   const lxmf = makeLxmf("My Boat");
   const nomadnet = makeNomadnet();
-  const rfed = {
-    deliveryDest: {
-      announceCalls: 0,
-      async announce() {
-        this.announceCalls += 1;
-      },
-    },
-  };
   const embeddedRfed = {
     announceCalls: 0,
     async announce() {
@@ -203,28 +174,20 @@ test("triggerAnnounce re-announces every destination at once on a connectivity c
       lxmf,
       displayName: "My Boat",
       nomadnet,
-      rfed,
       embeddedRfed,
       propagationLxmf,
     },
     () => {},
   );
 
-  assert.equal(n, 5, "all five destinations announced");
+  // LXMF, the NomadNet site, the embedded rfed node and the propagation
+  // destination — an external RFed client needs no announce (a v3 device
+  // has no destination of its own).
+  assert.equal(n, 4, "all four destinations announced");
   assert.deepEqual(lxmf.announceCalls, ["My Boat"]);
   assert.equal(nomadnet.destination.announceCalls, 1);
-  assert.equal(rfed.deliveryDest.announceCalls, 1);
   assert.equal(embeddedRfed.announceCalls, 1);
   assert.equal(propagationLxmf.announceCalls, 1);
-});
-
-test("triggerAnnounce tolerates an rfed client without a deliveryDest", async () => {
-  const lxmf = makeLxmf("My Boat");
-  const n = await triggerAnnounce(
-    { lxmf, displayName: "My Boat", rfed: {} },
-    () => {},
-  );
-  assert.equal(n, 1, "only LXMF announced (rfed skipped)");
 });
 
 test("triggerAnnounce continues when the embedded rfed node announce fails", async () => {

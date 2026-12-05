@@ -334,26 +334,34 @@ test("buildPluginUiSchema covers exactly every schema top-level property", () =>
   );
 });
 
-test("buildPluginSchema exposes the rfed embedded-node sync options (sync_peers + from_static_only)", () => {
+test("buildPluginSchema drops the removed rfed v1 options and keeps the v3 ones", () => {
   const schema = buildPluginSchema([]);
   const rfed = schema.properties.embedded_nodes.properties.rfed.properties;
 
-  // sync_peers: array of 32-hex destination hashes, empty by default.
-  assert.equal(rfed.sync_peers.type, "array");
-  assert.deepEqual(rfed.sync_peers.default, []);
-  assert.equal(rfed.sync_peers.items.pattern, "^[0-9a-fA-F]{32}$");
-  // Its description must reflect the 0.6.3 default (auto-discover + seeded
-  // static peers), not the old allow-list behaviour.
-  assert.match(
-    rfed.sync_peers.description,
-    /auto-discovers/, // describes the default track-all behaviour
-  );
+  // The v1 surface is gone in RFed v3: no FedSync peer sync, no backup
+  // failover, no per-store TTL knobs.
+  for (const removed of [
+    "sync_peers",
+    "from_static_only",
+    "blob_ttl_days",
+    "deferred_ttl_days",
+    "backup_interval_seconds",
+  ]) {
+    assert.equal(rfed[removed], undefined, `${removed} removed`);
+  }
 
-  // from_static_only: boolean, off by default (track every discovered peer).
-  assert.equal(rfed.from_static_only.type, "boolean");
-  assert.equal(rfed.from_static_only.default, false);
-  assert.match(
-    rfed.from_static_only.description,
-    /allow-list/, // documents the opt-in allow-list mode
-  );
+  // The v3 knobs stay.
+  assert.equal(rfed.enabled.type, "boolean");
+  assert.equal(rfed.name.type, "string");
+  assert.equal(rfed.stamp_cost.type, "number");
+  assert.equal(rfed.stamp_flexibility.type, "number");
+  assert.equal(rfed.storage_limit_mb.type, "number");
+  assert.equal(rfed.maintenance_interval_seconds.type, "number");
+});
+
+test("buildPluginSchema defaults stamp enforcement on (RNS 1.6.2 parity)", () => {
+  const schema = buildPluginSchema([]);
+  const stamps = schema.properties.stamps.properties;
+  assert.equal(stamps.enforce.default, true);
+  assert.equal(stamps.generation.default, true);
 });

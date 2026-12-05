@@ -254,11 +254,22 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
     "    listen_ip = 127.0.0.1",
     `    listen_port = ${meshPort}`,
     "",
+    ...(process.env.CREW_DEBUG ? ["[logging]", "loglevel = 8", ""] : []),
   ];
   if (pythonStamps) {
-    // Keep Python-side proof-of-work mining fast; on 1.5 this section is
-    // unknown and simply ignored (we only write it when the side is 1.6+).
-    rnsdConfig.push("[stamps]", "destination_value = 16.0", "");
+    // Keep Python-side proof-of-work fast; on 1.5 this section is unknown and
+    // simply ignored (we only write it when the side is 1.6+). RNS 1.6.2
+    // enforces announce stamps by default at its 23.5 required cost, so the
+    // required cost is lowered to the same 16.0 the crew and the plugin mine
+    // at — on rnsd (or it drops every announce on this test mesh outright)
+    // and on the crew (or it drops the plugin's announces and path
+    // responses, which stamp at the plugin's 16.0 target).
+    rnsdConfig.push(
+      "[stamps]",
+      "destination_value = 16.0",
+      "destination_cost = 16.0",
+      "",
+    );
   }
   fs.writeFileSync(path.join(rnsdConfigDir, "config"), rnsdConfig.join("\n"));
 
@@ -276,17 +287,40 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
     "",
   ];
   if (pythonStamps) {
-    crewConfig.push("[stamps]", "destination_value = 16.0", "");
+    crewConfig.push(
+      "[stamps]",
+      "destination_value = 16.0",
+      "destination_cost = 16.0",
+      "",
+    );
   }
   fs.writeFileSync(path.join(crewConfigDir, "config"), crewConfig.join("\n"));
 
   // --- Launch rnsd --------------------------------------------------------
-  const rnsd = spawn("rnsd", ["--config", rnsdConfigDir], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const rnsd = spawn(
+    "rnsd",
+    [
+      "--config",
+      rnsdConfigDir,
+      // CREW_DEBUG opts into rnsd's verbose log (captured to a fixed temp
+      // path below) — the daemon logs almost nothing at the default level.
+      ...(process.env.CREW_DEBUG ? ["-v"] : []),
+    ],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+      // Without this Python buffers its stdout when piped, losing logs when
+      // the daemon is killed by the test teardown.
+      env: { ...process.env, PYTHONUNBUFFERED: "1" },
+    },
+  );
   let rnsdErr = "";
   rnsd.stderr.on("data", (d) => {
     rnsdErr += d;
+  });
+  rnsd.stdout.on("data", (d) => {
+    if (process.env.CREW_DEBUG) {
+      fs.appendFileSync("/tmp/rnsd-interop.log", d);
+    }
   });
   await waitForPort(sharedInstancePort, 15000);
   await waitForPort(meshPort, 15000);
@@ -299,7 +333,7 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
       crewConfigDir,
       workDir,
     ],
-    { stdio: ["pipe", "pipe", "pipe"] },
+    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env } },
   );
   /** @type {{type:string, title?:string, content?:string}[]} */
   const crewLines = [];
@@ -351,8 +385,14 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
       // On 1.6+ this test exists to exercise the stamped wire path: opt the
       // plugin's stamp emission back in (the plugin config defaults it off
       // while upstream mines announce stamps on the main thread). The mining
-      // target itself is lowered via TransportCore.DESTINATION_VALUE above.
-      stamps: { generation: pythonStamps },
+      // targets are lowered to match the Python side's 16.0 (emission AND
+      // the required announce value — with RNS 1.6.2 enforcement on, an
+      // announce stamped below the required value is dropped).
+      stamps: {
+        generation: pythonStamps,
+        destination_value: 16,
+        required_value: 16,
+      },
       messaging: {
         send_alerts: true,
         digital_switching: false,
@@ -434,6 +474,17 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
       if (plugin) await plugin.stop();
     } catch {
       /* best effort */
+    }
+    if (process.env.CREW_DEBUG) {
+      try {
+        const crewLog = fs.readFileSync(path.join(workDir, "crew.log"), "utf8");
+        fs.writeFileSync("/tmp/crew-interop.log", crewLog);
+        console.log(
+          "crew.log tail:\n" + crewLog.split("\n").slice(-100).join("\n"),
+        );
+      } catch {
+        /* no crew log */
+      }
     }
     await stopProc(crew);
     await stopProc(rnsd);

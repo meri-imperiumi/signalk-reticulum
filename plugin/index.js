@@ -79,7 +79,7 @@ const {
   encodeShipTelemetry,
   makeShipTelemetryPublisher,
   makeEmbeddedShipTelemetryPublisher,
-  pullDeferredMessages,
+  drainDeferredMessages,
   setupRFed,
   setupEmbeddedRFedClient,
   handleInboundShipTelemetry,
@@ -580,12 +580,10 @@ module.exports = (app) => {
       // same hardware, ~0.1s on a fast host): still a real
       // proof-of-work, comparable to the 15.8 path-request stamps the
       // mesh already emits by default. The achieved value doubles as the
-      // destination's advertised link cost; a future mesh-wide
-      // enforcement phase with higher required values would eventually
-      // reject low stamps on strict interfaces, so operators can raise
+      // destination's advertised link cost; a mesh whose required values
+      // rise will eventually reject low stamps, so operators can raise
       // stamps.destination_value toward 25 as their hardware and the
-      // mesh allow. Enforcement itself stays off regardless, so
-      // unstamped traffic is accepted either way during the rollout.
+      // mesh allow.
       const stampGeneration = config?.stamps?.generation !== false;
       const configuredStampValue = Number(config?.stamps?.destination_value);
       const stampValue =
@@ -600,21 +598,24 @@ module.exports = (app) => {
       // Stamp *enforcement* (receive side): reject announces and path
       // requests that carry no stamp or one below the required value, and
       // link requests whose keystamp falls below the destination's
-      // advertised cost. Off by default — the RNS 1.6.1 reference keeps
-      // enforcement off during the rollout, and enabling it rejects every
-      // pre-1.6 peer outright (their announces, link requests and path
-      // requests carry no stamps at all), which on a mixed-version mesh
-      // means blackholing NomadNet/Sideband installs. The required announce
-      // value defaults to the same 18 the node emits, so an enforcing node
-      // is self-consistent; the reference's own default is 23.5. Link
-      // requests are checked against each destination's advertised link
-      // cost (our emission target), path requests against the reference's
-      // 15.8 PR cost. reticulum-js 0.10.1's transport-level
+      // advertised cost. ON by default, matching RNS 1.6.2 / reticulum-js
+      // 0.11.0, whose transport knobs now default to enforcing (an
+      // unstamped announce is exactly the spam the stamps exist to stop,
+      // and emitting stamps without ever checking them only taxes the
+      // honest mesh). Opting out is a deliberate mixed-mesh decision:
+      // enforcement rejects every pre-1.6 peer outright (their announces,
+      // link requests and path requests carry no stamps at all), which
+      // blackholes old NomadNet/Sideband installs. The required announce
+      // value defaults to the same 18 the node emits, so an enforcing
+      // node is self-consistent; the reference's own default is 23.5.
+      // Link requests are checked against each destination's advertised
+      // link cost (our emission target), path requests against the
+      // reference's 15.8 PR cost. reticulum-js's transport-level
       // DESTINATION_COST static is never read on the announce path (the
       // validator falls back to a frozen 23.5 constant when the receiving
       // interface carries no value), so the required value is stamped onto
       // every interface at registration below.
-      const stampsEnforce = config?.stamps?.enforce === true;
+      const stampsEnforce = config?.stamps?.enforce !== false;
       const configuredRequiredValue = Number(config?.stamps?.required_value);
       const stampRequiredValue =
         Number.isFinite(configuredRequiredValue) && configuredRequiredValue >= 8
@@ -1315,7 +1316,6 @@ module.exports = (app) => {
               lxmf: plugin.lxmf,
               displayName,
               nomadnet: plugin.nomadnet,
-              rfed: plugin.rfed,
               embeddedRfed: plugin.embeddedRfed,
               propagationLxmf: plugin.embeddedPropagation
                 ? plugin.lxmf
@@ -1798,9 +1798,9 @@ module.exports = (app) => {
         // channel, and received boats are populated as Signal K vessel
         // targets. Transmit and receive are independent opt-ins. When an
         // embedded RFed node is running, we use it instead of looking for
-        // an external node. RFed runs on its own `rfed.delivery` destination
-        // (separate from the LXMF router), so it works whether or not
-        // messaging came up.
+        // an external node. RFed v3 has no destination of its own — the
+        // device holds one session on the node's `rfed.link` — so it works
+        // whether or not messaging came up.
         if (
           config &&
           config.rfed &&
@@ -1820,10 +1820,11 @@ module.exports = (app) => {
           const selfIdentityHashHex = toHex(plugin.identity.identityHash);
           const selfMmsi = readString(readSelf(app, "mmsi"));
           /**
-           * Brings up the RFed client against `nodeHex`: announces our
-           * `rfed.delivery` destination, subscribes to the channel, and (when
-           * transmit is on) schedules the snapshot publisher. Errors are
-           * logged and never thrown.
+           * Brings up the RFed client against `nodeHex`: opens the session
+           * on the node's `rfed.link` (connect, hello, subscribe —
+           * maintained by setupRFed's timers), and (when transmit is on)
+           * schedules the snapshot publisher. Errors are logged and never
+           * thrown.
            */
           const bringUpRfed = async (nodeHex) => {
             try {
@@ -1853,7 +1854,6 @@ module.exports = (app) => {
                 {
                   nodeHashHex: nodeHex,
                   channel: rfedChannel,
-                  announceIntervalMs,
                 },
                 onRFedMessage,
                 app.debug,
@@ -1861,28 +1861,19 @@ module.exports = (app) => {
               unsubscribes.push(rfedSetup.teardown);
               plugin.rfed = rfedSetup.client;
 
-              // Receive: periodically pull deferred messages from the RFed node
-              // (messages that weren't fanout-delivered because we were offline).
-              // Pull continues until no more pending messages.
+              // Receive: drain the posts the node queued for us (published
+              // while we were offline) shortly after the session comes up.
+              // setupRFed keeps draining on its own timer afterwards.
               if (rfedReceive) {
-                const pullOnce = () => {
-                  pullDeferredMessages(
+                const drainOnce = () => {
+                  drainDeferredMessages(
                     rfedSetup.client,
-                    fromHex(nodeHex),
                     rfedChannel,
-                    onRFedMessage,
                     app.debug,
                   ).catch((e) => app.debug(`RFed pull error: ${e.message}`));
                 };
-                // Initial pull once the node is ready, to catch messages
-                // stored while we were offline.
-                const cancelInitialPull = fireWhenReady(rns, pullOnce, 10000);
-                // Periodic pull every 5 minutes to catch deferred messages.
-                const pullTimer = setInterval(pullOnce, 5 * 60 * 1000);
-                unsubscribes.push(() => {
-                  cancelInitialPull();
-                  clearInterval(pullTimer);
-                });
+                const cancelInitialDrain = fireWhenReady(rns, drainOnce, 10000);
+                unsubscribes.push(cancelInitialDrain);
               }
 
               // Transmit: publish a vessel snapshot to the channel on the
@@ -1891,7 +1882,6 @@ module.exports = (app) => {
               if (rfedTransmit) {
                 const publishShip = makeShipTelemetryPublisher(
                   rfedSetup.client,
-                  nodeHex,
                   rfedChannel,
                 );
                 const rawInterval = Number(config.rfed.interval_seconds);
@@ -1927,10 +1917,10 @@ module.exports = (app) => {
             await bringUpRfed(configuredRfedHex);
           } else {
             // No explicit node: auto-discover the closest rfed federation
-            // node from its announce on the mesh (other boats'
-            // rfed.delivery announces are ignored) and bring up the client
-            // once heard. The grace window picks the fewest-hops candidate
-            // among announces heard near-simultaneously, then locks in.
+            // node from its `rfed.link` announce on the mesh and bring up the
+            // client once heard. The grace window picks the fewest-hops
+            // candidate among announces heard near-simultaneously, then
+            // locks in.
             app.debug(
               "RFed enabled with no node configured; auto-discovering " +
                 "the closest rfed federation node via announces",

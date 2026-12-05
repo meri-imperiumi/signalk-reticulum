@@ -220,10 +220,9 @@ test("embedded propagation stays open when the traffic policy does not throttle"
 test("embedded RFed enabled by default when config missing", async () => {
   const logs = [];
   deps.loadRFedStores = async () => ({
-    blobStore: { allMessageIds: () => [] },
-    subscriptions: [],
-    deferred: { totalLen: () => 0 },
-    notify: { count: 0 },
+    itemStore: { entriesOldestFirst: () => [] },
+    subscriptions: { exportRecords: () => [] },
+    deferred: { exportRecords: () => [] },
   });
   deps.saveRFedStores = async () => {};
 
@@ -373,20 +372,18 @@ test("setupEmbeddedPropagationNode teardown clears the initial peer-sync timer w
 
 test("setupEmbeddedRFedNode re-announces the node on the interval and stops on teardown", async () => {
   deps.loadRFedStores = async () => ({
-    blobStore: { allMessageIds: () => [] },
-    subscriptions: [],
-    deferred: { totalLen: () => 0 },
-    notify: { count: 0 },
+    itemStore: { entriesOldestFirst: () => [] },
+    subscriptions: { exportRecords: () => [] },
+    deferred: { exportRecords: () => [] },
   });
   deps.saveRFedStores = async () => {};
   const announceCalls = [];
   /** A fake RFedNode that records announce() and start(). */
   class FakeRFedNode {
     constructor() {
-      this.blobStore = { allMessageIds: () => [] };
-      this.subscriptions = { length: 0 };
-      this.deferred = { totalLen: () => 0 };
-      this.notifyRegistry = { count: 0 };
+      this.itemStore = { entriesOldestFirst: () => [] };
+      this.subscriptions = { exportRecords: () => [] };
+      this.deferred = { exportRecords: () => [] };
     }
     async start() {
       await this.announce();
@@ -396,7 +393,7 @@ test("setupEmbeddedRFedNode re-announces the node on the interval and stops on t
       return Promise.resolve();
     }
     tickMaintenance() {
-      return { blobsEvicted: 0, deferredEvicted: 0 };
+      return { subscriptionsExpired: 0, deferredExpired: 0, itemsExpired: 0 };
     }
     stop() {}
   }
@@ -428,31 +425,21 @@ test("setupEmbeddedRFedNode re-announces the node on the interval and stops on t
   }
 });
 
-// --- FedSync config forwarding (0.6.3 fromStaticOnly) ----------------------
+// --- RFed v3 config forwarding ---------------------------------------------
 
 /**
  * A fake RFedNode that captures the constructor options so a test can assert
- * on the config forwarded to FedSync (staticPeers / fromStaticOnly), records
- * announce/start/stop, and exposes the stores teardown touches.
+ * on the config forwarded to the node, records announce/start/stop, and
+ * exposes the stores teardown touches.
  */
 class CapturingRFedNode {
   constructor(opts) {
     CapturingRFedNode.lastOptions = opts;
-    this.blobStore = { allMessageIds: () => [] };
-    this.subscriptions = { length: 0 };
-    this.deferred = { totalLen: () => 0 };
-    this.notifyRegistry = { count: 0 };
+    this.itemStore = { entriesOldestFirst: () => [] };
+    this.subscriptions = { exportRecords: () => [] };
+    this.deferred = { exportRecords: () => [] };
     // Expose the config the plugin passed so tests can read it off the node.
     this.config = opts?.config;
-    // A real fedSync the plugin may poke; start() now seeds it, so the plugin
-    // must NOT call seedStaticPeers() itself.
-    this.fedSync = {
-      seedStaticPeersCalls: 0,
-      seedStaticPeers() {
-        this.seedStaticPeersCalls++;
-      },
-      localNodeHash: null,
-    };
   }
   async start() {
     await this.announce();
@@ -461,7 +448,7 @@ class CapturingRFedNode {
     return Promise.resolve();
   }
   tickMaintenance() {
-    return { blobsEvicted: 0, deferredEvicted: 0 };
+    return { subscriptionsExpired: 0, deferredExpired: 0, itemsExpired: 0 };
   }
   stop() {}
 }
@@ -469,28 +456,29 @@ class CapturingRFedNode {
 /** Shared store fakes for the RFed-node tests below. */
 function rfedStoreFakes() {
   deps.loadRFedStores = async () => ({
-    blobStore: { allMessageIds: () => [] },
-    subscriptions: [],
-    deferred: { totalLen: () => 0 },
-    notify: { count: 0 },
+    itemStore: { entriesOldestFirst: () => [] },
+    subscriptions: { exportRecords: () => [] },
+    deferred: { exportRecords: () => [] },
   });
   deps.saveRFedStores = async () => {};
 }
 
-test("setupEmbeddedRFedNode forwards staticPeers and fromStaticOnly=false (default) to the RFedNode config", async () => {
+test("setupEmbeddedRFedNode forwards the v3 knobs to the RFedNode config", async () => {
   rfedStoreFakes();
   const realNode = deps.RFedNode;
   deps.RFedNode = CapturingRFedNode;
   try {
     await setupEmbeddedRFedNode({
-      rns: { transport: { requestPath: () => Promise.resolve() } },
+      rns: {},
       identity: {},
       config: {
         embedded_nodes: {
           rfed: {
             enabled: true,
-            sync_peers: ["ab".repeat(16)],
-            // from_static_only omitted -> default false
+            name: "meri-rfed",
+            stamp_cost: 18,
+            stamp_flexibility: 4,
+            storage_limit_mb: 250,
           },
         },
       },
@@ -498,75 +486,17 @@ test("setupEmbeddedRFedNode forwards staticPeers and fromStaticOnly=false (defau
       log: () => {},
     });
     const cfg = CapturingRFedNode.lastOptions.config;
-    assert.deepEqual(
-      cfg.staticPeers.map((h) => h.length),
-      [16],
-      "static peer bytes forwarded",
-    );
-    assert.equal(cfg.fromStaticOnly, false, "default is track-all");
-  } finally {
-    deps.RFedNode = realNode;
-    Object.assign(deps, REAL_DEPS);
-  }
-});
-
-test("setupEmbeddedRFedNode forwards fromStaticOnly=true when from_static_only is enabled", async () => {
-  rfedStoreFakes();
-  const realNode = deps.RFedNode;
-  deps.RFedNode = CapturingRFedNode;
-  try {
-    await setupEmbeddedRFedNode({
-      rns: { transport: { requestPath: () => Promise.resolve() } },
-      identity: {},
-      config: {
-        embedded_nodes: {
-          rfed: {
-            enabled: true,
-            sync_peers: ["cd".repeat(16)],
-            from_static_only: true,
-          },
-        },
-      },
-      dataDir: null,
-      log: () => {},
-    });
-    const cfg = CapturingRFedNode.lastOptions.config;
-    assert.equal(cfg.fromStaticOnly, true, "allow-list mode forwarded");
-  } finally {
-    deps.RFedNode = realNode;
-    Object.assign(deps, REAL_DEPS);
-  }
-});
-
-test("setupEmbeddedRFedNode does not call fedSync.seedStaticPeers() itself (RFedNode.start() does it in 0.6.3)", async () => {
-  // Pre-0.6.3 the plugin manually called node.fedSync.seedStaticPeers() after
-  // start(); 0.6.3 moved that into RFedNode.start(), so the plugin must no
-  // longer call it (a redundant re-seed). Assert it is left untouched here.
-  rfedStoreFakes();
-  const realNode = deps.RFedNode;
-  deps.RFedNode = CapturingRFedNode;
-  try {
-    const result = await setupEmbeddedRFedNode({
-      rns: { transport: { requestPath: () => Promise.resolve() } },
-      identity: {},
-      config: {
-        embedded_nodes: {
-          rfed: {
-            enabled: true,
-            sync_peers: ["ab".repeat(16)],
-          },
-        },
-      },
-      dataDir: null,
-      log: () => {},
-    });
-    assert.ok(result.node, "rfed node started");
-    assert.equal(
-      result.node.fedSync.seedStaticPeersCalls,
-      0,
-      "plugin does not seed static peers itself",
-    );
-    result.teardown();
+    assert.equal(cfg.name, "meri-rfed");
+    assert.equal(cfg.stampCost, 18);
+    assert.equal(cfg.stampFlexibility, 4);
+    assert.equal(cfg.storageLimitBytes, 250 * 1000 * 1000);
+    // The node takes backup registrations only when RFed §7 arrives; the
+    // plugin never turns it on.
+    assert.equal(cfg.backup ?? false, false);
+    // The v1 federation options no longer exist in the schema and are not
+    // forwarded anywhere.
+    assert.equal(cfg.staticPeers, undefined);
+    assert.equal(cfg.fromStaticOnly, undefined);
   } finally {
     deps.RFedNode = realNode;
     Object.assign(deps, REAL_DEPS);
@@ -575,16 +505,16 @@ test("setupEmbeddedRFedNode does not call fedSync.seedStaticPeers() itself (RFed
 
 // Regression: when `storage_limit_mb` is unset, the embedded RFed node must
 // still have a working byte cap. The plugin used to pass `storageLimitBytes:
-// null` when the option was unset; `BlobStore` only applies its 2 GiB spec
+// null` when the option was unset; the store only applies its 2 GiB spec
 // default for `undefined` (not `null`), so `null` was read as a 0-byte cap by
 // `_evictToFit` — every ingest evicted the previous blob and
-// `rfedBlobsStored` stayed pinned at 1. The plugin now defaults
+// `rfedPostsStored` stayed pinned at 1. The plugin now defaults
 // `storage_limit_mb` to 500 (the cap reason: blobs fetched by subscribers via
 // a peered node never purge this node's own copy, so the store needs a cap to
 // stay bounded). This drives the real `loadRFedStores` dataDir path (no
 // storage limit set) end to end with a real Reticulum + RFedNode and publishes
 // three snapshots.
-test("setupEmbeddedRFedNode keeps every published blob when storage_limit_mb is unset", async () => {
+test("setupEmbeddedRFedNode keeps every published post when storage_limit_mb is unset", async () => {
   Object.assign(deps, REAL_DEPS);
   assert.equal(
     typeof deps.loadRFedStores,
@@ -610,7 +540,7 @@ test("setupEmbeddedRFedNode keeps every published blob when storage_limit_mb is 
     // The store must have the new 500 MB plugin default, not null (null was
     // the 0-byte-cap bug this test guards against).
     assert.equal(
-      result.node.blobStore.storageLimitBytes,
+      result.node.itemStore.storageLimitBytes,
       500 * 1000 * 1000,
       "unset storage_limit_mb uses the 500 MB default",
     );
@@ -620,14 +550,14 @@ test("setupEmbeddedRFedNode keeps every published blob when storage_limit_mb is 
       DEFAULT_CHANNEL,
     );
     const packed = new Uint8Array([1, 2, 3, 4]);
-    assert.equal(result.node.blobStore.allMessageIds().length, 0);
+    assert.equal(result.node.itemStore.entriesOldestFirst().length, 0);
     await publish(packed);
     await publish(packed);
     await publish(packed);
     assert.equal(
-      result.node.blobStore.allMessageIds().length,
+      result.node.itemStore.entriesOldestFirst().length,
       3,
-      "every published blob is retained",
+      "every published post is retained",
     );
   } finally {
     if (result) result.teardown();

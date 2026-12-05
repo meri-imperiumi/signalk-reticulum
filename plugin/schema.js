@@ -209,15 +209,14 @@ function buildPluginSchema(interfaces) {
         type: "object",
         title: "RNS 1.6 proof-of-work stamps",
         description:
-          "Emission of RNS 1.6 network proof-of-work stamps (the wire " +
-          "shapes the RNS 1.6.1 reference emits during its current " +
-          '"Enabled stamp generation" rollout: stamped announces, stamped ' +
-          "path requests, stamped link requests). Stamp *enforcement* stays " +
-          "off everywhere during the rollout, so unstamped traffic from this " +
-          "node and its peers is accepted either way. Mining runs in the " +
-          "fast node:crypto stamper's worker thread where available; note " +
+          "Emission and enforcement of RNS 1.6 network proof-of-work stamps " +
+          "(the wire behavior the RNS 1.6.2 reference ships: stamped " +
+          "announces, stamped path requests, stamped link requests, and " +
+          "enforcement of all three on receive). Mining runs in the fast " +
+          "node:crypto stamper's worker thread where available; note " +
           "reticulum-js re-mines each destination's stamp after every " +
-          "restart, so the mining target matters on slow hosts. Also note " +
+          "restart (its first announce after a restart is persisted once " +
+          "mined), so the mining target matters on slow hosts. Also note " +
           "pre-1.6 peers reject the appended stamp extension inside " +
           "announce app_data entirely.",
         properties: {
@@ -242,14 +241,13 @@ function buildPluginSchema(interfaces) {
               "Proof-of-work target mined for each destination's announce " +
               "stamp (fractional cost: the integer part is bits of work, so " +
               "each +1 doubles mining time). Default 18.0 ≈ 260k trials ≈ " +
-              "~1s per destination on boat-class hardware; the RNS 1.6.1 " +
-              "rollout target of 25.0 ≈ 33.5M trials takes minutes per " +
+              "~1s per destination on boat-class hardware; the RNS " +
+              "reference target of 25.0 ≈ 33.5M trials takes minutes per " +
               "destination there and stalls startup on slow hosts. The " +
               "achieved value doubles as the destination's advertised link " +
-              "cost; a future mesh-wide enforcement phase with higher " +
-              "required values would eventually reject stamps below its " +
-              "bar, so raise this toward 25 as your hardware and the mesh " +
-              "allow. Changing this restarts the plugin.",
+              "cost; an enforcing mesh will eventually reject stamps below " +
+              "its bar, so raise this toward 25 as your hardware and the " +
+              "mesh allow. Changing this restarts the plugin.",
             default: 18,
             minimum: 8,
             maximum: 25.5,
@@ -262,14 +260,15 @@ function buildPluginSchema(interfaces) {
               "Reject announces and path requests that carry no stamp or " +
               "one below the required value, and link requests whose " +
               "keystamp falls below the destination's advertised cost. " +
-              "OFF by default — the RNS 1.6.1 reference keeps enforcement " +
-              "off during the rollout, and enabling it rejects every " +
-              "pre-1.6 peer outright (their announces, link requests and " +
-              "path requests carry no stamps at all), blackholing " +
-              "NomadNet/Sideband installs on a mixed-version mesh. Enable " +
-              "only once the peers you care about all run stamp-capable " +
-              "software. Changing this restarts the plugin.",
-            default: false,
+              "ON by default, matching RNS 1.6.2 — an unstamped announce " +
+              "is exactly the spam the stamps exist to stop, and emitting " +
+              "stamps without ever checking them only taxes the honest " +
+              "mesh. Turn off only as a deliberate mixed-mesh decision: " +
+              "enforcement rejects every pre-1.6 peer outright (their " +
+              "announces, link requests and path requests carry no stamps " +
+              "at all), blackholing old NomadNet/Sideband installs. " +
+              "Changing this restarts the plugin.",
+            default: true,
           },
           required_value: {
             type: "number",
@@ -623,10 +622,11 @@ function buildPluginSchema(interfaces) {
           "Signal K vessel targets so they show up on charts and instrument " +
           "panels like AIS targets. Transmit and receive are independent " +
           "opt-ins. RFed is a separate protocol from the Sideband/Columba crew " +
-          "messaging: run an rfed federation node and enter any of its rfed.* " +
-          "destination hashes below. The snapshot uses a custom versioned " +
-          "format (both ends are Signal K nodes), not Sideband's packed " +
-          "telemetry, and is carried in the LXMF FIELD_TELEMETRY field.",
+          "messaging: run an rfed federation node (standard version 3) and " +
+          "enter its rfed.link destination hash below. The snapshot uses a " +
+          "custom versioned format (both ends are Signal K nodes), not " +
+          "Sideband's packed telemetry, and is carried in the LXMF " +
+          "FIELD_TELEMETRY field.",
         properties: {
           enabled: {
             type: "boolean",
@@ -641,13 +641,13 @@ function buildPluginSchema(interfaces) {
             type: "string",
             title: "RFed node destination hash",
             description:
-              "Any 32-character hexadecimal rfed.* destination hash of the " +
-              "rfed federation node to subscribe to and publish through (they " +
-              "all share one identity). Find it from the federation node's " +
-              "announce. Leave empty to auto-discover the closest federation " +
-              "node from its announce on the mesh (the fewest-hops rfed.* " +
-              "announce heard shortly after start is used automatically; " +
-              "other boats' rfed.delivery announces are ignored).",
+              "The 32-character hexadecimal rfed.link destination hash of the " +
+              "rfed federation node (standard version 3) to subscribe to and " +
+              "publish through — the one destination a v3 node announces. " +
+              "Find it from the node's rfed.link announce. Leave empty to " +
+              "auto-discover the closest federation node from its announce on " +
+              "the mesh (the fewest-hops rfed.link announce heard shortly " +
+              "after start is used automatically).",
             default: "",
             pattern: "^([0-9a-fA-F]{32})?$",
           },
@@ -880,11 +880,12 @@ function buildPluginSchema(interfaces) {
             type: "object",
             title: "RFed federation node",
             description:
-              "Embedded RFed federation node configuration. When enabled, " +
-              "the plugin runs its own rfed federation node that relays " +
-              "channel messages and provides store-and-forward for " +
-              "telemetry channels. This replaces the need for an external " +
-              "RFed node (the rfed.node setting is ignored when this is enabled).",
+              "Embedded RFed federation node configuration (RFed standard " +
+              "version 3). When enabled, the plugin runs its own rfed " +
+              "federation node that serves device sessions on its rfed.link " +
+              "destination — channel posts, store-and-forward queues and " +
+              "pulls. This replaces the need for an external RFed node (the " +
+              "rfed.node setting is ignored when this is enabled).",
             properties: {
               enabled: {
                 type: "boolean",
@@ -905,21 +906,26 @@ function buildPluginSchema(interfaces) {
               },
               stamp_cost: {
                 type: "number",
-                title: "Stamp cost (bits)",
+                title: "Stamp cost",
                 description:
-                  "Proof-of-work leading-zero bits required for channel " +
-                  "messages. Set to 0 to disable. Defaults to 16 bits.",
+                  "Proof-of-work stamp cost (fractional: the integer part is " +
+                  "bits of work) a device must pay to publish a channel post " +
+                  "here, announced in the rfed.link app_data. A post's stamp " +
+                  "is valid when its value meets cost minus the flexibility " +
+                  "below; a post without a stamp is refused whenever " +
+                  "cost-minus-flexibility is above zero. Set to 0 (with " +
+                  "flexibility 0) to run a free channel. Defaults to 16.",
                 default: 16,
                 minimum: 0,
                 maximum: 32,
               },
               stamp_flexibility: {
                 type: "number",
-                title: "Stamp flexibility (bits)",
+                title: "Stamp flexibility",
                 description:
-                  "Downward cost tolerance for stamp validation. A message " +
-                  "with a stamp cost at least this many bits below the " +
-                  "required cost is accepted. Defaults to 3 bits.",
+                  "Downward cost tolerance for stamp validation: a post with " +
+                  "a stamp worth at least (cost − flexibility) is accepted " +
+                  "(RFed §4.2). Defaults to 3.",
                 default: 3,
                 minimum: 0,
                 maximum: 32,
@@ -928,85 +934,23 @@ function buildPluginSchema(interfaces) {
                 type: "number",
                 title: "Storage limit (MB)",
                 description:
-                  "Maximum storage for channel blobs. Oldest and largest " +
-                  "blobs are evicted when the limit is reached. Defaults to " +
-                  "500 MB; the RFed spec default is 2 GiB — raise this if you " +
-                  "want to keep more federation history.",
+                  "Maximum storage for channel posts. Oldest posts are " +
+                  "evicted when the limit is reached. Defaults to 500 MB; " +
+                  "the RFed spec default is 2 GiB — raise this if you want " +
+                  "to keep more federation history.",
                 default: 500,
-                minimum: 1,
-              },
-              blob_ttl_days: {
-                type: "number",
-                title: "Blob TTL (days)",
-                description:
-                  "Maximum age for stored blobs. Old blobs are pruned " +
-                  "regardless of storage limit. Defaults to 30 days.",
-                default: 30,
-                minimum: 1,
-              },
-              deferred_ttl_days: {
-                type: "number",
-                title: "Deferred delivery TTL (days)",
-                description:
-                  "Maximum age for entries in the deferred delivery queue. " +
-                  "Defaults to 7 days.",
-                default: 7,
                 minimum: 1,
               },
               maintenance_interval_seconds: {
                 type: "number",
                 title: "Maintenance interval (seconds)",
                 description:
-                  "How often to run maintenance (prune old messages/blobs, " +
-                  "persist stores to disk). Defaults to 3600 seconds (1 " +
-                  "hour).",
+                  "How often to run maintenance (RFed §10 expiry: 30-day " +
+                  "hello-renewed subscriptions, 7-day queue entries, 30-day " +
+                  "stored posts, 180-day id memory — plus persisting stores " +
+                  "to disk). Defaults to 3600 seconds (1 hour).",
                 default: 3600,
                 minimum: 60,
-              },
-              backup_interval_seconds: {
-                type: "number",
-                title: "Backup tick interval (seconds)",
-                description:
-                  "How often to run backup failover checks (push deferred " +
-                  "messages to backup nodes, adopt from failed owners). " +
-                  "Defaults to 30 seconds.",
-                default: 30,
-                minimum: 10,
-              },
-              sync_peers: {
-                type: "array",
-                title: "Static federation peers",
-                description:
-                  "List of 32-character hexadecimal destination hashes of " +
-                  "other RFed federation nodes to sync with periodically. " +
-                  "These are seeded as immediately-due sync targets (sync " +
-                  "fires on startup). By default the node also auto-discovers " +
-                  "and syncs with every other rfed.node peer it hears on the " +
-                  "mesh; enable 'from_static_only' to restrict federation to " +
-                  "just these peers. Leave empty for no static peers.",
-                default: [],
-                items: {
-                  type: "string",
-                  pattern: "^[0-9a-fA-F]{32}$",
-                  minLength: 32,
-                  maxLength: 32,
-                },
-              },
-              from_static_only: {
-                type: "boolean",
-                title: "Sync only with the static peers above",
-                description:
-                  "When enabled, the node only syncs with the federation " +
-                  "peers listed under 'sync_peers' and ignores every other " +
-                  "rfed.node peer discovered on the mesh (an explicit " +
-                  "allow-list). When disabled (the default), the node syncs " +
-                  "with every discovered rfed.node peer and additionally seeds " +
-                  "the 'sync_peers' for immediate sync — the federation " +
-                  "behaviour matching the Rust rfed CLI. Useful on a slow or " +
-                  "expensive link where you only want to federate with " +
-                  "trusted peers. Requires at least one 'sync_peers' entry " +
-                  "to have any effect.",
-                default: false,
               },
             },
             additionalProperties: false,

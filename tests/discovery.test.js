@@ -34,12 +34,7 @@ test("aspectNameHashHex matches @reticulum/core's aspectNameHash (SHA-256[:10])"
   const {
     aspectNameHash,
   } = require("@reticulum/core/src/transport/discovery.js");
-  for (const aspect of [
-    PROPAGATION_ASPECT,
-    "rfed.delivery",
-    "rfed.channel.subscribe",
-    "lxmf.delivery",
-  ]) {
+  for (const aspect of [PROPAGATION_ASPECT, "rfed.link", "lxmf.delivery"]) {
     const lib = Buffer.from(await aspectNameHash(aspect)).toString("hex");
     assert.equal(aspectNameHashHex(aspect), lib, `match for ${aspect}`);
   }
@@ -59,11 +54,11 @@ test("aspectNameHashesHex maps an array of aspects", () => {
   ]);
 });
 
-test("RFed discovery aspects exclude the client-only rfed.delivery", () => {
-  assert.ok(!RFED_NODE_ASPECTS.includes("rfed.delivery"));
-  // The federation-node entry points are all present.
-  assert.ok(RFED_NODE_ASPECTS.includes("rfed.channel.subscribe"));
-  assert.ok(RFED_NODE_ASPECTS.includes("rfed.channel.publish"));
+test("RFed discovery aspects are the v3 node's rfed.link", () => {
+  // A v3 federation node announces exactly one destination, `rfed.link`, and
+  // there is no client destination to exclude anymore (a v3 device speaks on
+  // the node's link).
+  assert.deepEqual(RFED_NODE_ASPECTS, ["rfed.link"]);
 });
 
 // --- discoverClosestNode ----------------------------------------------------
@@ -282,7 +277,7 @@ test("discoverClosestNode unsubscribe detaches the listener and never fires onSe
   assert.deepEqual(selected, []);
 });
 
-test("discoverClosestNode can match any aspect in a set (rfed server aspects)", async () => {
+test("discoverClosestNode can match any aspect in a set (rfed node aspect)", async () => {
   const transport = makeTransport();
   const hashes = aspectNameHashesHex(RFED_NODE_ASPECTS);
   const selected = [];
@@ -292,12 +287,12 @@ test("discoverClosestNode can match any aspect in a set (rfed server aspects)", 
     graceMs: 0,
     onSelect: (hex) => selected.push(hex),
   });
-  // An announce on rfed.channel.publish (a server aspect) matches.
+  // An announce on rfed.link (the v3 node's destination) matches.
   transport.dispatchEvent(
     new CustomEvent(
       "announce",
       announceDetail({
-        nameHashHex: aspectNameHashHex("rfed.channel.publish"),
+        nameHashHex: aspectNameHashHex("rfed.link"),
         destinationHashHex: "ab".repeat(16),
         hops: 1,
       }),

@@ -33,7 +33,12 @@ CONFIG_DIR = sys.argv[1]
 WORK_DIR = sys.argv[2]
 
 os.makedirs(WORK_DIR, exist_ok=True)
-RNS.loglevel = RNS.LOG_CRITICAL
+RNS.loglevel = RNS.LOG_DEBUG if os.environ.get("CREW_DEBUG") else RNS.LOG_CRITICAL
+if os.environ.get("CREW_DEBUG"):
+    # RNS writes logs to stdout, which would pollute the JSON line protocol —
+    # send them to a file the test dumps on failure instead.
+    RNS.logdest = RNS.LOG_FILE
+    RNS.logfile = os.path.join(WORK_DIR, "crew.log")
 
 reticulum = RNS.Reticulum(configdir=CONFIG_DIR)
 router = LXMF.LXMRouter(storagepath=os.path.join(WORK_DIR, "crew-storage"), autopeer=False)
@@ -111,17 +116,20 @@ def pinger():
             time.sleep(0.5)
     if js_dest is None:
         return
+    RNS.log(f"pinger: target {RNS.prettyhexrep(js_dest)}", RNS.LOG_DEBUG)
     js_identity = None
     while running and js_identity is None:
         js_identity = RNS.Identity.recall(js_dest)
         if js_identity is None:
+            RNS.log("pinger: identity not recalled, requesting path", RNS.LOG_DEBUG)
             try:
                 RNS.Transport.request_path(js_dest)
-            except Exception:
-                pass
+            except Exception as e:
+                RNS.log(f"pinger: path request failed: {e}", RNS.LOG_DEBUG)
             time.sleep(1)
     if js_identity is None:
         return
+    RNS.log("pinger: identity learned, sending pings", RNS.LOG_DEBUG)
     js_out = RNS.Destination(
         js_identity, RNS.Destination.OUT, RNS.Destination.SINGLE, "lxmf", "delivery"
     )
@@ -135,8 +143,9 @@ def pinger():
                 desired_method=LXMF.LXMessage.OPPORTUNISTIC,
             )
             router.handle_outbound(msg)
-        except Exception:
-            pass
+            RNS.log("pinger: ping submitted", RNS.LOG_DEBUG)
+        except Exception as e:
+            RNS.log(f"pinger: ping failed: {e}", RNS.LOG_DEBUG)
 
 
 threading.Thread(target=reannouncer, daemon=True).start()

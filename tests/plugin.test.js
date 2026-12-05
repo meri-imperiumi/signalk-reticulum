@@ -756,8 +756,8 @@ test("stamp emission and enforcement follow the stamps config", async () => {
   TransportCore.STAMP_PATH_REQUESTS = false;
   TransportCore.STAMP_LINK_REQUESTS = false;
   TransportCore.DESTINATION_VALUE = 25;
-  TransportCore.STAMPS_ENFORCED = true;
-  TransportCore.LR_STAMPS_ENFORCED = true;
+  TransportCore.STAMPS_ENFORCED = false;
+  TransportCore.LR_STAMPS_ENFORCED = false;
   TransportCore.DESTINATION_COST = 23.5;
 
   try {
@@ -776,10 +776,10 @@ test("stamp emission and enforcement follow the stamps config", async () => {
     );
     assert.equal(
       TransportCore.STAMPS_ENFORCED,
-      false,
-      "enforcement off by default: it rejects every pre-1.6 peer outright",
+      true,
+      "enforcement on by default (RNS 1.6.2 parity): an unstamped announce is exactly the spam the stamps exist to stop",
     );
-    assert.equal(TransportCore.LR_STAMPS_ENFORCED, false);
+    assert.equal(TransportCore.LR_STAMPS_ENFORCED, true);
     assert.equal(
       TransportCore.DESTINATION_COST,
       18,
@@ -791,7 +791,7 @@ test("stamp emission and enforcement follow the stamps config", async () => {
       stamps: {
         generation: false,
         destination_value: 22,
-        enforce: true,
+        enforce: false,
         required_value: 23.5,
       },
     });
@@ -809,13 +809,13 @@ test("stamp emission and enforcement follow the stamps config", async () => {
     );
     assert.equal(
       TransportCore.STAMPS_ENFORCED,
-      true,
-      "stamps.enforce turns on announce and path request enforcement",
+      false,
+      "stamps.enforce = false opts out of announce and path request enforcement",
     );
     assert.equal(
       TransportCore.LR_STAMPS_ENFORCED,
-      true,
-      "stamps.enforce turns on link request enforcement",
+      false,
+      "stamps.enforce = false opts out of link request enforcement",
     );
     assert.equal(
       TransportCore.DESTINATION_COST,
@@ -1369,11 +1369,11 @@ test("booting on an already-metered connection starts the node throttled", async
   await plugin.stop();
 });
 
-test("a connectivity change re-announces the rfed.delivery destination", async () => {
-  // The external RFed client's subscriber destination must be refreshed on
-  // a Starlink/LTE transition so the federation node keeps routing live
-  // fanout to us over a working mesh path, instead of waiting up to the
-  // re-announce interval (PROTOCOL-SPEC.md §7.5 / §9.7).
+test("a connectivity change leaves the RFed client alone (a v3 device has no destination of its own)", async () => {
+  // The external RFed v3 client holds a session on the *node's* rfed.link —
+  // it has no subscriber destination to re-announce on a Starlink/LTE
+  // transition (the old rfed.delivery announce is gone with v1). LXMF
+  // delivery is still re-announced alongside the rest.
   const realClient = rfed.deps.RFedClient;
   rfed.deps.RFedClient = FakeRFedClient;
   FakeRFedClient.instances.length = 0;
@@ -1394,12 +1394,7 @@ test("a connectivity change re-announces the rfed.delivery destination", async (
 
     const client = plugin.rfed;
     assert.ok(client, "rfed client brought up");
-    assert.ok(client.deliveryDest, "deliveryDest exposed by listen()");
-    assert.equal(
-      client.deliveryDest.announceCalls,
-      0,
-      "no connectivity re-announce yet",
-    );
+    assert.equal(client.closeCalls, 0, "client session untouched");
 
     app._onDelta({
       updates: [
@@ -1410,11 +1405,10 @@ test("a connectivity change re-announces the rfed.delivery destination", async (
     });
     await new Promise((r) => setTimeout(r, 10));
 
-    assert.equal(
-      client.deliveryDest.announceCalls,
-      1,
-      "rfed.delivery re-announced on connectivity change",
-    );
+    // The client's session was neither closed nor re-established by the
+    // connectivity trigger; its own timers keep the session alive.
+    assert.equal(client.closeCalls, 0);
+    assert.equal(client.connectCalls, 1);
     // LXMF delivery is re-announced alongside it.
     assert.deepEqual(plugin.lxmf.announceCalls, ["Boat"]);
 
@@ -3124,37 +3118,45 @@ test("stop flushes the persistence layer", async () => {
 const RFED_NODE = "cd".repeat(16);
 
 /**
- * A minimal RFedClient fake: records listen/subscribe/publish calls and lets a
- * test deliver a decoded fanout message to the onMessage callback handed to
- * `listen`. The constructor signature mirrors the real client.
+ * A minimal RFedClient fake modelling the v3 link session: connect → hello →
+ * subscribe on one link, live pushes through `onMessage`, publishes by channel
+ * name. The constructor signature mirrors the real client.
  */
 class FakeRFedClient {
   constructor({ identity, rns }) {
     this.identity = identity;
     this.rns = rns;
+    this.link = null;
+    this.helloDone = false;
+    this.connectCalls = 0;
+    this.helloCalls = 0;
+    this.closeCalls = 0;
     FakeRFedClient.instances.push(this);
   }
-  async listen(onMessage) {
-    this.onMessage = onMessage;
-    this.listenCalls = (this.listenCalls || 0) + 1;
-    // Mirror the real RFedClient: listen() creates the rfed.delivery
-    // destination and exposes it for re-announce (and app_data clearing).
-    this.deliveryDest = {
-      announceCalls: 0,
-      async announce() {
-        this.announceCalls += 1;
-      },
-    };
-    return Buffer.from("11".repeat(16), "hex");
+  async connect(nodeHash) {
+    this.connectCalls = (this.connectCalls || 0) + 1;
+    this.nodeHash = nodeHash;
+    this.link = { addEventListener() {} };
   }
-  async subscribe(nodeHash, channel) {
+  async hello() {
+    this.helloCalls = (this.helloCalls || 0) + 1;
+    this.helloDone = true;
+    return { channels: [] };
+  }
+  async subscribe(channel, wake = false) {
     this.subscribeCalls = this.subscribeCalls || [];
-    this.subscribeCalls.push({ nodeHash, channel });
-    return { ok: true, stampCost: 0 };
+    this.subscribeCalls.push({ channel, wake });
+    return true;
   }
-  async publish(nodeHash, channel, message) {
+  async pullAll(channel) {
+    return 0;
+  }
+  async publish(channel, message) {
     this.publishCalls = this.publishCalls || [];
-    this.publishCalls.push({ nodeHash, channel, message });
+    this.publishCalls.push({ channel, message });
+  }
+  async close() {
+    this.closeCalls = (this.closeCalls || 0) + 1;
   }
 }
 FakeRFedClient.instances = [];
@@ -3208,12 +3210,15 @@ test(
     });
     assert.equal(FakeRFedClient.instances.length, 1);
     const client = FakeRFedClient.instances[0];
-    assert.equal(client.listenCalls, 1);
+    // The v3 session: connect (link) → hello → subscribe.
+    assert.equal(client.connectCalls, 1);
+    assert.equal(client.helloCalls, 1);
     assert.ok(client.subscribeCalls.length >= 1);
     assert.equal(client.subscribeCalls[0].channel, "public.signalk.vessels");
+    assert.deepEqual([...client.nodeHash], [...Buffer.from(RFED_NODE, "hex")]);
     assert.ok(
       app.debugCalls.some((args) =>
-        /Announced rfed\.delivery destination/.test(args.join(" ")),
+        /Connected to rfed\.link node/.test(args.join(" ")),
       ),
     );
     await plugin.stop();
@@ -3298,8 +3303,7 @@ test(
         client.publishCalls && client.publishCalls.length >= 1,
         "at least one snapshot published",
       );
-      const { nodeHash, channel, message } = client.publishCalls[0];
-      assert.deepEqual([...nodeHash], [...Buffer.from(RFED_NODE, "hex")]);
+      const { channel, message } = client.publishCalls[0];
       assert.equal(channel, "public.signalk.vessels");
       assert.ok(message.fields instanceof Map);
       assert.ok(message.fields.has(FIELD_TELEMETRY));
@@ -3389,8 +3393,7 @@ test(
         rfed: { enabled: true, node: "", receive_telemetry: true },
       });
 
-      // Discovery matches the rfed federation-node server aspects and excludes
-      // the client-only rfed.delivery.
+      // Discovery matches the v3 federation node's rfed.link aspect.
       assert.ok(captured, "discoverClosestNode was called");
       assert.deepEqual(
         captured.nameHashesHex.slice().sort(),
@@ -3402,7 +3405,7 @@ test(
       await captured.onSelect(RFED_NODE, 1);
       assert.equal(FakeRFedClient.instances.length, 1);
       const client = FakeRFedClient.instances[0];
-      assert.equal(client.listenCalls, 1);
+      assert.equal(client.connectCalls, 1);
       assert.ok(client.subscribeCalls.length >= 1);
       assert.ok(
         app.debugCalls.some((args) =>

@@ -23,12 +23,6 @@ const { loadLXMFStore, saveLXMFStore, loadRFedStores, saveRFedStores } =
 
 /** Default maintenance interval (seconds) - same as rfed CLI */
 const MAINTENANCE_INTERVAL_DEFAULT = 3600;
-/** Default backup interval (seconds) - same as rfed CLI */
-const BACKUP_INTERVAL_DEFAULT = 30;
-/** Default blob TTL (days) */
-const BLOB_TTL_DAYS_DEFAULT = 30;
-/** Default deferred TTL (days) */
-const DEFERRED_TTL_DAYS_DEFAULT = 7;
 
 /** Injected dependencies; tests swap these for fakes. */
 const deps = {
@@ -270,12 +264,10 @@ async function setupEmbeddedPropagationNode({
 /**
  * Sets up an embedded RFed federation node.
  *
- * The RFed node is configured with:
- * - Disk-persisted stores (blob store, subscriptions, deferred, notify)
+ * The RFed v3 node is configured with:
+ * - Disk-persisted stores (item store, subscriptions, deferred queue)
  * - Configurable stamp cost and stamp flexibility (default 16/3)
- * - Periodic maintenance and persistence
- * - Backup failover support (optional)
- * - Static peer sync (optional)
+ * - Periodic maintenance (RFed §10 expiry) and persistence
  *
  * @param {object} options
  * @param {object} options.rns - The Reticulum instance
@@ -283,15 +275,15 @@ async function setupEmbeddedPropagationNode({
  * @param {object} options.config - Plugin configuration
  * @param {string|null} options.dataDir - Plugin data directory (for storage)
  * @param {number} [options.announceIntervalMs] - When positive, re-announce
- *   `rfed.node` and all the rfed service destinations at this cadence so
- *   cached mesh paths stay fresh (PROTOCOL-SPEC.md §7.5 / §9.7); 0/absent
- *   keeps the single announce done at start.
+ *   the `rfed.link` destination at this cadence so cached mesh paths stay
+ *   fresh (PROTOCOL-SPEC.md §7.5 / §9.7); 0/absent keeps the announce done at
+ *   start plus the node's own 6-hour re-announce timer.
  * @param {object} [options.traffic] - Metered-internet traffic policy (see
  *   `traffic.js`). The current `@reticulum/rfed` release has no per-identity
- *   publish/subscribe gate (0.9.13's admission control bounds transfer
- *   abuse but cannot tell boat traffic from 3rd-party traffic), so the
- *   policy is only logged here; a future reticulum-js release's metered
- *   levers plug into this option.
+ *   publish/subscribe gate (the §4.2 stamp gate bounds publish abuse but
+ *   cannot tell boat traffic from 3rd-party traffic), so the policy is only
+ *   logged here; a future reticulum-js release's metered levers plug into
+ *   this option.
  * @param {(...args:any[])=>void} options.log - Logger function
  * @returns {Promise<{node: object|null, teardown: ()=>void}>}
  */
@@ -317,24 +309,16 @@ async function setupEmbeddedRFedNode({
   const maintenanceInterval =
     Number(rfedConfig.maintenance_interval_seconds) ||
     MAINTENANCE_INTERVAL_DEFAULT;
-  const _backupInterval =
-    Number(rfedConfig.backup_interval_seconds) || BACKUP_INTERVAL_DEFAULT;
-  const blobTtlDays = Number(rfedConfig.blob_ttl_days) || BLOB_TTL_DAYS_DEFAULT;
-  const deferredTtlDays =
-    Number(rfedConfig.deferred_ttl_days) || DEFERRED_TTL_DAYS_DEFAULT;
-  // 500 MB default: the BlobStore's built-in fallback is the 2 GiB rfed spec
+  // 500 MB default: the ItemStore's built-in fallback is the 2 GiB rfed spec
   // default, which is more federation history than a boat node needs. The cap
-  // is essential here for the same reason as on the LXMF store: blobs fetched
+  // is essential here for the same reason as on the LXMF store: posts fetched
   // by subscribers via a peered node never purge this node's own copy, so
   // without a cap the store grows forever. (Historical note: this value must
-  // never be `null` — `BlobStore` only substitutes its default for
-  // `undefined`, and a `null` cap was read as 0 bytes, evicting every blob on
-  // each ingest and leaving `rfedBlobsStored` stuck at 1.)
+  // never be `null` — the store substitutes its default only for `undefined`,
+  // and a `null` cap was read as 0 bytes, evicting every post on each ingest.)
   const storageLimitMb = Number(rfedConfig.storage_limit_mb) || 500;
 
   const storageLimitBytes = storageLimitMb * 1000 * 1000;
-  const blobTtlSecs = blobTtlDays * 24 * 3600;
-  const deferredTtlSecs = deferredTtlDays * 24 * 3600;
 
   let stores;
   if (dataDir) {
@@ -345,10 +329,9 @@ async function setupEmbeddedRFedNode({
       });
       log(
         `Loaded RFed stores from ${rfedDataDir}: ` +
-          `${stores.blobStore.allMessageIds().length} blob(s), ` +
-          `${stores.subscriptions.length} subscription(s), ` +
-          `${stores.deferred.totalLen()} deferred, ` +
-          `${stores.notify.count} notify registration(s).`,
+          `${stores.itemStore.entriesOldestFirst().length} stored post(s), ` +
+          `${stores.subscriptions.exportRecords().length} subscription(s), ` +
+          `${stores.deferred.exportRecords().length} queued post(s).`,
       );
     } catch (e) {
       log(`Failed to load RFed stores: ${e.message}`);
@@ -358,34 +341,14 @@ async function setupEmbeddedRFedNode({
 
   if (!stores) {
     // Create empty stores if no data directory
-    const { BlobStore, SubscriptionTable, DeferredQueue, NotifyRegistry } =
+    const { ItemStore, SubscriptionTable, DeferredQueue } =
       require("@reticulum/rfed");
     stores = {
-      blobStore: new BlobStore({ storageLimitBytes }),
+      itemStore: new ItemStore({ storageLimitBytes }),
       subscriptions: new SubscriptionTable(),
       deferred: new DeferredQueue(),
-      notify: new NotifyRegistry(),
     };
   }
-
-  // Prepare static peers for FedSync (seeded as immediately-due sync targets
-  // regardless of announce presence).
-  const staticPeerHexes = Array.isArray(rfedConfig.sync_peers)
-    ? rfedConfig.sync_peers.filter(
-        (p) => typeof p === "string" && p.length === 32,
-      )
-    : [];
-  const staticPeers = staticPeerHexes.map((hex) => RNS.fromHex(hex));
-
-  // fromStaticOnly mirrors Rust `from_static_only` (added in
-  // @reticulum/core 0.6.3). The 0.6.3 default is `false`: FedSync tracks
-  // *every* announced `rfed.node` peer and additionally seeds the configured
-  // static peers for immediate sync — the federation-correct behaviour that
-  // matches the Rust `rfed` CLI (pre-0.6.3 the JS engine tracked only static
-  // peers whenever any were configured, diverging from Rust). Set to `true`
-  // to restrict federation to the configured `sync_peers` only (e.g. a boat
-  // on a slow/expensive link that wants to sync with trusted peers alone).
-  const fromStaticOnly = rfedConfig.from_static_only === true;
 
   try {
     const node = new deps.RFedNode({
@@ -397,20 +360,16 @@ async function setupEmbeddedRFedNode({
         stampCost,
         stampFlexibility: stampFlex,
         storageLimitBytes,
-        blobTtlSecs,
-        deferredTtlSecs,
-        staticPeers,
-        fromStaticOnly,
       },
     });
 
     await node.start();
     // Metered-internet throttle (traffic.js): the current @reticulum/rfed has
-    // no per-identity publish/subscribe gate (0.9.13's admission control
-    // bounds transfer abuse but cannot tell boat traffic from 3rd-party
-    // traffic), so the policy is only surfaced here — a future
-    // reticulum-js release's metered levers plug into this option (and into
-    // applyMeteredPolicy's flip handler).
+    // no per-identity publish/subscribe gate (the stamp/admission gates bound
+    // transfer abuse but cannot tell boat traffic from 3rd-party traffic), so
+    // the policy is only surfaced here — a future reticulum-js release's
+    // metered levers plug into this option (and into applyMeteredPolicy's
+    // flip handler).
     const throttled = !!(traffic && traffic.throttleThirdParty);
     log(
       `Embedded RFed federation node started ` +
@@ -421,11 +380,11 @@ async function setupEmbeddedRFedNode({
           : ""),
     );
 
-    // Periodically re-announce rfed.node and every service destination so
-    // cached mesh paths to them stay fresh (PROTOCOL-SPEC.md §7.5 / §9.7) —
-    // without this a transit relay evicts the paths within minutes and remote
-    // boats can no longer path-request subscribe/publish/pull/notify. 0/
-    // absent keeps the single announce `node.start()` already did.
+    // Periodically re-announce the node's `rfed.link` destination so cached
+    // mesh paths to it stay fresh (PROTOCOL-SPEC.md §7.5 / §9.7) — without
+    // this a transit relay evicts the path within minutes and remote boats
+    // can no longer reach the link session. 0/absent keeps the announce
+    // `node.start()` did plus the node's own 6-hour re-announce timer.
     let announceTimer = null;
     if (announceIntervalMs && announceIntervalMs > 0) {
       announceTimer = setInterval(() => {
@@ -435,22 +394,26 @@ async function setupEmbeddedRFedNode({
       }, announceIntervalMs);
     }
 
-    // Set up periodic maintenance and persistence
+    // Set up periodic maintenance and persistence. tickMaintenance applies
+    // the RFed §10 expiry (30-day hello-renewed subscriptions, 7-day queue
+    // entries, 30-day stored posts, 180-day id memory); the plugin owns the
+    // cadence and the persistence timing.
     const maintenanceTimer = setInterval(async () => {
       try {
-        const { blobsEvicted, deferredEvicted } = node.tickMaintenance();
+        const { subscriptionsExpired, deferredExpired, itemsExpired } =
+          node.tickMaintenance();
         if (dataDir) {
           const rfedDataDir = `${dataDir}/rfed`;
           await deps.saveRFedStores(rfedDataDir, {
-            blobStore: node.blobStore,
+            itemStore: node.itemStore,
             subscriptions: node.subscriptions,
             deferred: node.deferred,
-            notify: node.notifyRegistry,
           });
         }
-        if (blobsEvicted || deferredEvicted) {
+        if (subscriptionsExpired || deferredExpired || itemsExpired) {
           log(
-            `RFed maintenance: evicted ${blobsEvicted} blob(s), ${deferredEvicted} deferred; persisted.`,
+            `RFed maintenance: expired ${subscriptionsExpired} subscription(s), ` +
+              `${deferredExpired} queued post(s), ${itemsExpired} stored post(s); persisted.`,
           );
         }
       } catch (e) {
@@ -458,55 +421,7 @@ async function setupEmbeddedRFedNode({
       }
     }, maintenanceInterval * 1000);
 
-    // Request paths to static peers so the node can reach them for sync
-    for (const peerHex of staticPeerHexes) {
-      try {
-        rns.transport
-          .requestPath(RNS.fromHex(peerHex))
-          .catch((e) =>
-            log(`RFed path request for ${peerHex} failed: ${e.message}`),
-          );
-      } catch (e) {
-        log(`RFed failed to request path to ${peerHex}: ${e.message}`);
-      }
-    }
-
-    // Set up periodic sync with federation peers using FedSync's auto-sync.
-    // As of @reticulum/core 0.6.3, RFedNode.start() already sets the local
-    // node hash and seeds the configured static peers as immediately-due sync
-    // targets, so we no longer call fedSync.seedStaticPeers() ourselves.
-    // FedSync's default (fromStaticOnly = false) tracks *every* announced
-    // rfed.node peer and seeds the static peers; with fromStaticOnly = true it
-    // tracks only the static peers (an explicit allow-list). Either way
-    // syncPeers() is a no-op until a peer is due, so the timer is safe to run
-    // unconditionally (like the LXMF node).
-    let syncTimer = null;
-    let initialSyncTimer = null;
-    if (typeof node.syncPeers === "function") {
-      const syncOnce = async () => {
-        try {
-          const totalBlobs = await node.syncPeers();
-          if (totalBlobs > 0) {
-            log(`RFed peer sync completed: ${totalBlobs} blob(s) ingested`);
-          }
-        } catch (e) {
-          log(`RFed peer sync failed: ${e.message}`);
-        }
-      };
-      // Initial sync after 5 seconds
-      initialSyncTimer = setTimeout(syncOnce, 5000);
-      // Periodic sync every 5 minutes
-      const intervalMs = 5 * 60 * 1000;
-      syncTimer = setInterval(syncOnce, intervalMs);
-      log(
-        `RFed peer sync timer started (static peers: ${staticPeerHexes.length}, ` +
-          `${fromStaticOnly ? "static-only" : "auto-discover"} mode)`,
-      );
-    }
-
     const teardown = () => {
-      if (initialSyncTimer) clearTimeout(initialSyncTimer);
-      if (syncTimer) clearInterval(syncTimer);
       clearInterval(maintenanceTimer);
       if (announceTimer) clearInterval(announceTimer);
       if (node && typeof node.stop === "function") {
@@ -519,10 +434,9 @@ async function setupEmbeddedRFedNode({
             try {
               const rfedDataDir = `${dataDir}/rfed`;
               await deps.saveRFedStores(rfedDataDir, {
-                blobStore: node.blobStore,
+                itemStore: node.itemStore,
                 subscriptions: node.subscriptions,
                 deferred: node.deferred,
-                notify: node.notifyRegistry,
               });
               log("RFed stores persisted on shutdown");
             } catch (e) {

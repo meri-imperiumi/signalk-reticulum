@@ -27,12 +27,17 @@
  * {@link setupRFed} and {@link makeShipTelemetryPublisher} touch the network,
  * through the {@link deps}-injected `RFedClient` so tests can fake it.
  *
+ * The channel protocol is the RFed standard, version 3 (the upstream
+ * `RFed/spec/RFed.md`): one link per device to the node's `rfed.link`
+ * destination, hello-gated, with stamped posts whose ids derive from their
+ * content.
+ *
  * @file rfed.js
  */
 
 const RNS = require("@reticulum/core");
 const { LXMessage } = require("@reticulum/lxmf");
-const { RFedClient } = require("@reticulum/rfed");
+const { RFedClient, deliveryHashFor } = require("@reticulum/rfed");
 const { FIELD_TELEMETRY } = require("./telemetry");
 const { extractTelemetryField } = require("./telemetry");
 
@@ -40,6 +45,7 @@ const { extractTelemetryField } = require("./telemetry");
 const deps = {
   RFedClient,
   LXMessage,
+  deliveryHashFor,
   MsgPack: RNS.MsgPack,
   fromHex: RNS.fromHex,
   toHex: RNS.toHex,
@@ -59,8 +65,8 @@ const DESTINATION_HASH_BYTES = 16;
  */
 const DEFAULT_CHANNEL = "public.signalk.vessels";
 
-/** Default re-subscribe cadence (refreshes the cached PoW stamp cost). */
-const DEFAULT_SUBSCRIBE_INTERVAL_MS = 30 * 60 * 1000;
+/** Default cadence for draining the node's per-device queue (RFed §3.5). */
+const DEFAULT_PULL_INTERVAL_MS = 5 * 60 * 1000;
 
 /**
  * Resolves the configured channel name, defaulting to the public Signal K
@@ -463,14 +469,14 @@ function handleInboundShipTelemetry(
  * RFed client's `wrapChannelMessage` overwrites them with the correct
  * channel/sender `lxmf.delivery` hashes before signing — confusing the bare
  * identity hash for the `lxmf.delivery` destination hash is the classic rfed
- * bug (see `RFed/SPEC.md`).
+ * bug (see the RFed standard). The client stamps the post itself at the cost
+ * announced by the node (RFed §4.2).
  *
- * @param {object} client - An `RFedClient`.
- * @param {string} nodeHashHex - The federation node's destination hash (hex).
+ * @param {object} client - An `RFedClient` (connected and helloed).
  * @param {string} channel - The channel name to publish on.
  * @returns {(packedTelemetry:Uint8Array)=>Promise<void>}
  */
-function makeShipTelemetryPublisher(client, nodeHashHex, channel) {
+function makeShipTelemetryPublisher(client, channel) {
   return async function publishShipTelemetry(packedTelemetry) {
     if (!client || !packedTelemetry) {
       return;
@@ -483,92 +489,66 @@ function makeShipTelemetryPublisher(client, nodeHashHex, channel) {
       content: "",
       fields: new Map([[FIELD_TELEMETRY, packedTelemetry]]),
     });
-    await client.publish(deps.fromHex(nodeHashHex), channel, message);
+    await client.publish(channel, message);
   };
 }
 
 /**
- * Periodically pulls deferred messages from the RFed node for a channel.
- * This fetches messages that were deferred (e.g., due to offline subscribers)
- * so they're not lost. The pull continues until no more pending messages.
+ * Drains the posts the federation node queued for this device (RFed §3.5) —
+ * everything published while we were offline or whose live push went
+ * unconfirmed. The client decodes each pulled post and dispatches it through
+ * `client.onMessage`, exactly like a live link push; the queue only lets go
+ * of entries once their page Resource is proven (§3.5), so an interrupted
+ * drain simply re-serves them next time.
  *
- * @param {object} client - An `RFedClient`.
- * @param {Uint8Array} nodeHash - The federation node's destination hash.
- * @param {string} channel - The channel name to pull from.
- * @param {(decoded:any)=>void} onMessage - Callback for each pulled message.
+ * @param {object} client - An `RFedClient` (connected and helloed).
+ * @param {string} channel - The channel name to drain.
  * @param {(...args:any[])=>void} [log]
+ * @returns {Promise<number>} Posts drained and decoded.
  */
-async function pullDeferredMessages(
-  client,
-  nodeHash,
-  channel,
-  onMessage,
-  log = () => {},
-) {
-  if (!client) return;
-
-  let totalPulled = 0;
+async function drainDeferredMessages(client, channel, log = () => {}) {
+  if (!client) return 0;
   try {
-    let morePending = true;
-    while (morePending) {
-      const result = await client.pull(nodeHash, channel);
-      for (const item of result.items) {
-        try {
-          // Decode the pulled blob the same way fanout messages are decoded
-          const channelEntry = client._channelByHash(item.channelHash);
-          if (!channelEntry) {
-            log(`Pulled message for unknown channel`);
-            continue;
-          }
-          const { unwrapChannelMessage } = require("@reticulum/rfed");
-          const decoded = await unwrapChannelMessage({
-            innerBlob: item.blob,
-            channelIdentity: channelEntry.identity,
-            channelDeliveryHash: channelEntry.deliveryHash,
-          });
-          onMessage({
-            ...decoded,
-            channelHash: item.channelHash,
-            channelName: channelEntry.name,
-          });
-          totalPulled++;
-        } catch (e) {
-          log(`Failed to decode pulled message: ${e.message}`);
-        }
-      }
-      morePending = result.morePending;
+    const total = await client.pullAll(channel);
+    if (total > 0) {
+      log(`Drained ${total} queued post(s) from the RFed node`);
     }
-    if (totalPulled > 0) {
-      log(`Pulled ${totalPulled} deferred message(s) from RFed node`);
-    }
+    return total;
   } catch (e) {
     log(`RFed pull failed: ${e.message}`);
+    return 0;
   }
 }
 
+/** Default link-session maintenance cadence (re-connect + re-hello). */
+const DEFAULT_SESSION_INTERVAL_MS = 60 * 1000;
+
 /**
- * Brings up an RFed channel client against a federation node: starts listening
- * for live fanout deliveries on the node's own `rfed.delivery` destination and
- * subscribes to the channel (caching the advertised PoW stamp cost so later
- * publishes are stamped correctly).
+ * Brings up an RFed v3 channel client against a federation node.
  *
- * Subscription is best-effort and retried on a timer: the node's identity is
- * only recalled once its announce has been heard, so a subscribe fired before
- * that resolves fails harmlessly and the next retry (or a later publish that
- * re-subscribes) picks it up. Re-subscribing also refreshes the cached stamp
- * cost, which the RFed spec recommends doing at least once per session.
+ * The v3 client speaks RFed §3 on one link to the node's `rfed.link`
+ * destination: it connects (LINKREQUEST + link identify), sends `/hello`,
+ * and is then served — live channel pushes arrive on the held link through
+ * `client.onMessage`, and anything published while we were offline waits in
+ * the node's per-device queue until `pullAll` drains it (§3.5).
+ *
+ * The session is maintained on a timer: when the link has dropped (or the
+ * node identity was not yet known at first connect), the next tick reconnects,
+ * re-hellos and re-subscribes. Subscriptions are hello-renewed (§10 — 30 days
+ * after the last hello), so an hourly cadence keeps the registration alive
+ * indefinitely; queued posts are drained on the pull cadence.
  *
  * @param {object} rns - A Reticulum instance.
  * @param {object} identity - This node's Reticulum identity.
- * @param {{nodeHashHex:string, channel:string, subscribeIntervalMs?:number, announceIntervalMs?:number}} options
- *   `announceIntervalMs` re-announces the `rfed.delivery` destination at that
- *   cadence (first announce already fired in `listen()`), keeping the
- *   federation node's subscriber presence fresh and cached mesh paths alive
- *   (PROTOCOL-SPEC.md §7.5 / §9.7); 0/absent falls back to the single
- *   announce `listen()` did.
- * @param {(decoded:any)=>void} onMessage - Callback for each decoded fanout message.
+ * @param {{nodeHashHex:string, channel:string, sessionIntervalMs?:number, pullIntervalMs?:number}} options
+ *   `nodeHashHex` is the node's `rfed.link` destination hash (the only
+ *   destination a v3 federation node announces). `sessionIntervalMs` (default
+ *   60s) re-establishes the link session when it has dropped;
+ *   `pullIntervalMs` (default 5 min) drains queued posts.
+ * @param {(decoded:any)=>void} onMessage - Callback for each decoded post
+ *   (live push or pulled from the queue).
  * @param {(...args:any[])=>void} [log]
- * @returns {Promise<{client:object, deliveryHashHex:string, teardown:()=>void}>}
+ * @returns {Promise<{client:object, teardown:()=>void}>}
  */
 async function setupRFed(rns, identity, options, onMessage, log) {
   const debug = typeof log === "function" ? log : () => {};
@@ -578,83 +558,58 @@ async function setupRFed(rns, identity, options, onMessage, log) {
     throw new Error("setupRFed requires nodeHashHex and channel");
   }
   const client = new deps.RFedClient({ identity, rns });
+  client.onMessage = onMessage;
   const nodeHash = deps.fromHex(nodeHashHex);
 
-  // Announce our rfed.delivery destination and start receiving fanout.
-  let deliveryHashHex = "";
-  let deliveryDest = null;
-  try {
-    const deliveryHash = await client.listen(onMessage);
-    deliveryHashHex = deps.toHex(deliveryHash);
-    // `rfed.delivery` is a bare subscriber-delivery endpoint: it must not
-    // advertise the LXMF announce app_data that sharing an identity with the
-    // LXMRouter otherwise leaves on `identity.appData` (and which
-    // `Destination._emitAnnounce` falls back to when no per-destination
-    // override is set). Clear it so subsequent re-announces carry no
-    // app_data, matching a standalone RFed client. (The one announce
-    // `listen()` already broadcast is replaced on the next re-announce.)
-    deliveryDest = client.deliveryDest || null;
-    if (deliveryDest) {
-      deliveryDest.appData = new Uint8Array(0);
-    }
-    debug(`Announced rfed.delivery destination ${deliveryHashHex}`);
-  } catch (e) {
-    debug(`rfed listen failed: ${e.message}`);
-  }
-
-  // Subscribe (best-effort) and re-subscribe periodically to refresh the
-  // cached stamp cost and recover from a node-identity-not-yet-known start.
-  const subscribeOnce = async () => {
+  // One session establishment: connect (or reuse the live link), hello,
+  // subscribe. Every step is idempotent, so calling this after a drop or a
+  // failed first connect simply finishes the rest. Errors are logged, never
+  // thrown — the next tick retries.
+  const establish = async () => {
     try {
-      const res = await client.subscribe(nodeHash, channel);
-      debug(
-        `Subscribed to rfed channel "${channel}" on node ${nodeHashHex}` +
-          (res && res.stampCost != null
-            ? ` (stamp cost ${res.stampCost})`
-            : ""),
-      );
+      if (!client.link) {
+        await client.connect(nodeHash);
+        debug(`Connected to rfed.link node ${nodeHashHex}`);
+      }
+      if (!client.helloDone) {
+        await client.hello();
+        debug(`RFed node ${nodeHashHex} answered the hello`);
+      }
+      await client.subscribe(channel);
+      debug(`Subscribed to rfed channel "${channel}" on node ${nodeHashHex}`);
       return true;
     } catch (e) {
-      debug(
-        `rfed subscribe to "${channel}" on ${nodeHashHex} failed: ${e.message}`,
-      );
+      debug(`rfed session with ${nodeHashHex} not established: ${e.message}`);
       return false;
     }
   };
-  subscribeOnce().catch(() => {});
-  const intervalMs =
-    options.subscribeIntervalMs && options.subscribeIntervalMs > 0
-      ? options.subscribeIntervalMs
-      : DEFAULT_SUBSCRIBE_INTERVAL_MS;
-  const timer = setInterval(() => {
-    subscribeOnce().catch(() => {});
-  }, intervalMs);
 
-  // Periodically re-announce rfed.delivery so the federation node keeps
-  // treating us as a live subscriber (presence TTL) and so cached mesh paths
-  // to it stay fresh — the same rationale as the LXMF / NomadNet re-announce
-  // loops. Without this, a transit relay evicts the path within minutes and
-  // the node can no longer route live fanout to us. 0/absent keeps the single
-  // announce `listen()` already did.
-  let announceTimer = null;
-  if (
-    options.announceIntervalMs &&
-    options.announceIntervalMs > 0 &&
-    deliveryDest
-  ) {
-    announceTimer = setInterval(() => {
-      Promise.resolve(deliveryDest.announce()).catch((e) =>
-        debug(`rfed.delivery re-announce failed: ${e.message}`),
-      );
-    }, options.announceIntervalMs);
-  }
+  await establish();
+  const sessionMs =
+    options.sessionIntervalMs && options.sessionIntervalMs > 0
+      ? options.sessionIntervalMs
+      : DEFAULT_SESSION_INTERVAL_MS;
+  const sessionTimer = setInterval(() => {
+    establish().catch(() => {});
+  }, sessionMs);
+
+  // Periodically drain the node's per-device queue (posts published while we
+  // were offline or whose live push went unconfirmed). pullAll decodes each
+  // post and dispatches it through client.onMessage like a live push.
+  const pullMs =
+    options.pullIntervalMs && options.pullIntervalMs > 0
+      ? options.pullIntervalMs
+      : DEFAULT_PULL_INTERVAL_MS;
+  const pullTimer = setInterval(() => {
+    drainDeferredMessages(client, channel, debug).catch(() => {});
+  }, pullMs);
 
   return {
     client,
-    deliveryHashHex,
     teardown: () => {
-      clearInterval(timer);
-      if (announceTimer) clearInterval(announceTimer);
+      clearInterval(sessionTimer);
+      clearInterval(pullTimer);
+      Promise.resolve(client.close()).catch(() => {});
     },
   };
 }
@@ -672,12 +627,13 @@ async function setupRFed(rns, identity, options, onMessage, log) {
  *
  * The snapshot is wrapped with the canonical `wrapChannelMessage` codec
  * (EC-encrypted to the channel identity, RTID-preluded, LXMF-signed) —
- * identical bytes to what a remote `RFedClient.publish` puts on the wire — then
- * handed to `node._ingest`, which stores the blob (so it shows up in
- * `rfedBlobsStored`) and fans it out to *remote* subscribers over the mesh.
+ * identical bytes to what a remote `RFedClient.publish` puts on the wire —
+ * then stored under the derived content id and fanned out to subscribers
+ * (RFed §4.2–§4.3), exactly what `/channel/publish` does after its gates.
  * The embedded node therefore looks and behaves like a regular federation
- * node to everything outside. The local publish skips PoW stamp validation
- * (the operator trusts their own node); remote publishers still must stamp.
+ * node to everything outside. The local publish skips the stamp and link
+ * gates (the operator trusts their own node); remote publishers still must
+ * stamp.
  *
  * @param {object} node - An `RFedNode` (the embedded federation node).
  * @param {object} senderIdentity - This node's Reticulum identity (signs + EC).
@@ -689,11 +645,11 @@ function makeEmbeddedShipTelemetryPublisher(node, senderIdentity, channel) {
     if (!node || !packedTelemetry) {
       return;
     }
-    const { deriveChannel, deliveryHashFor } = require("@reticulum/rfed");
-    const { wrapChannelMessage } = require("@reticulum/rfed");
+    const { ItemStore, wrapChannelMessage } = require("@reticulum/rfed");
+    const { deriveChannel } = require("@reticulum/rfed");
     const { identity: channelIdentity, channelHash } =
       await deriveChannel(channel);
-    const senderLxmDeliveryHash = await deliveryHashFor(senderIdentity);
+    const senderLxmDeliveryHash = await deps.deliveryHashFor(senderIdentity);
     const message = new deps.LXMessage({
       // Overwritten by RFed's wrapChannelMessage before signing.
       sourceHash: new Uint8Array(DESTINATION_HASH_BYTES),
@@ -707,11 +663,18 @@ function makeEmbeddedShipTelemetryPublisher(node, senderIdentity, channel) {
       senderIdentity,
       senderLxmDeliveryHash,
       lxmMessage: message,
-      // The local publish is trusted (the operator owns this node); a stamp
-      // is never validated on the direct-ingest path, so none is generated.
-      stampCost: null,
     });
-    await node._ingest(channelHash, innerBlob);
+    // The trusted ingest path of §4.2 without its link/stamp gates: store
+    // under the derived content id (dedup), then fan out to subscribers.
+    const id = await ItemStore.itemId(channelHash, innerBlob);
+    if (node.itemStore.remembers(id)) {
+      return;
+    }
+    const stored = await node.itemStore.put(channelHash, innerBlob, null, 0);
+    if (!stored.stored) {
+      throw new Error("embedded RFed node refused the publish (storage)");
+    }
+    await node._fanoutPost(channelHash, innerBlob);
   };
 }
 
@@ -719,12 +682,12 @@ function makeEmbeddedShipTelemetryPublisher(node, senderIdentity, channel) {
  * Wires an in-process RFed client to the embedded federation node so received
  * channel messages reach the telemetry handler without a link.
  *
- * Taps the node's fanout: every blob the node ingests — whether published live
- * by a remote boat over the mesh, pulled in by peer sync, or originated by
+ * Taps the node's Channel Fanout (§4.3): every post the node ingests —
+ * whether published live by a remote boat over the mesh or originated by
  * this node's own transmitter — is decoded with the canonical
- * `unwrapChannelMessage` codec and passed to `onMessage` with the same shape a
- * link-based `RFedClient` produces. Only the configured channel is decoded
- * (blobs for other channels are skipped); the node's own published echo is
+ * `unwrapChannelMessage` codec and passed to `onMessage` with the same shape
+ * a link-based `RFedClient` produces. Only the configured channel is decoded
+ * (posts for other channels are skipped); the node's own published echo is
  * dropped by the existing self-identity guard in
  * {@link handleInboundShipTelemetry} (the next layer up), matching how the
  * remote path handles its own echo.
@@ -733,37 +696,32 @@ function makeEmbeddedShipTelemetryPublisher(node, senderIdentity, channel) {
  * and exists because a link-based `RFedClient` cannot reach a destination in
  * the same Reticulum process (see {@link makeEmbeddedShipTelemetryPublisher}'s
  * rationale). The embedded node stays a normal federation node to everything
- * outside: remote boats subscribe and publish via links exactly as they would
- * to any rfed node.
+ * outside: remote boats subscribe, publish and pull over one `rfed.link`
+ * session exactly as they would to any rfed node.
  *
- * When `identity` is supplied, the local client is also registered as a
- * channel subscriber directly in the node's `SubscriptionTable`. RFed peer
- * sync (`syncWithPeer` → `gapFromPeer`) only requests blobs for channels that
- * have at least one local subscription, and a link-based `/rfed/subscribe`
- * can't reach a destination in the same Reticulum process (the same loopback
- * gap this in-process client exists to bridge). Without registering, the
- * telemetry channel would have zero subscriptions, so peer sync would pull
- * nothing for it and the node's `rfedSubscriptions` status would read 0.
- * Registering directly makes the node both federate *and* subscribe to the
- * channel: remote peers' telemetry blobs for it are now pulled on sync, and
- * the subscription count reflects reality. The entry is idempotent and
- * removed on teardown.
+ * When `identity` is supplied, the local device is also registered as a
+ * channel subscriber directly in the node's `SubscriptionTable` (its Device
+ * Address is the `lxmf.delivery` hash of the identity, RFed §1/§3.1).
+ * Without registering, the telemetry channel would have zero subscribers, so
+ * the node's `rfedSubscriptions` status would read 0 — and the fanout would
+ * never queue posts for the local device. Registering directly makes the
+ * node both serve *and* subscribe to the channel; the entry is removed on
+ * teardown.
  *
- * The local `rfed.delivery` destination is never announced in-process, so
- * `_fanout`'s `isOnline` check is always false for the local subscriber —
- * live delivery (which would throw "No route to host" for our own unannounced
- * destination) is never attempted, and the blob is deferred instead. The
- * `_fanout` wrapper below drains that just-enqueued copy right after delivering
- * in-process, so the deferred queue (and its on-disk persistence) stays free
- * of a stale, never-pulled backlog.
+ * The local device never holds a link (see above), so `_fanoutPost`'s live
+ * push is never attempted for it and the post is deferred into the
+ * per-device queue instead. The `_fanoutPost` wrapper below drops that
+ * just-enqueued copy right after delivering in-process, so the deferred
+ * queue (and its on-disk persistence) stays free of a stale, never-pulled
+ * backlog.
  *
  * @param {object} node - An `RFedNode` (the embedded federation node).
  * @param {string} channel - The channel name to decode.
  * @param {(decoded:any)=>void} onMessage - Callback for each decoded message.
  * @param {(...args:any[])=>void} [log]
  * @param {object} [identity] - This node's Reticulum identity. When supplied,
- *   the local client is registered as a channel subscriber so peer sync pulls
- *   the channel and the subscription count is non-zero.
+ *   the local device is registered as a channel subscriber so the fanout
+ *   queues for it and the subscription count is non-zero.
  * @returns {Promise<{teardown:()=>void}>}
  */
 async function setupEmbeddedRFedClient(
@@ -784,62 +742,55 @@ async function setupEmbeddedRFedClient(
   const channelDeliveryHash = await deliveryHashFor(channelIdentity);
   const expectedChannelHex = deps.toHex(expectedChannelHash);
 
-  // Register the local client as a channel subscriber directly in the node's
-  // SubscriptionTable (see the rationale above). Without this, peer sync's
-  // `gapFromPeer` filters the channel out (no local subscribers) and the
-  // telemetry topic is never synced from peers.
-  let localSubscriberHash = null;
+  // Register the local device as a channel subscriber directly in the node's
+  // SubscriptionTable (see the rationale above). The Device Address (§1, §3.1)
+  // is the lxmf.delivery hash of the identity — not the bare identity hash.
+  let deviceAddress = null;
   if (
     identity &&
     node.subscriptions &&
     typeof node.subscriptions.subscribe === "function"
   ) {
     try {
-      await node.subscriptions.subscribe(identity, expectedChannelHash);
-      localSubscriberHash = new Uint8Array(identity.identityHash);
-      debug(
-        `Registered local RFed subscription for channel "${channel}" so peer sync pulls it`,
-      );
+      deviceAddress = await deliveryHashFor(identity);
+      node.subscriptions.subscribe(deviceAddress, expectedChannelHash, false);
+      debug(`Registered local RFed subscription for channel "${channel}"`);
     } catch (e) {
       debug(`Failed to register local RFed subscription: ${e.message}`);
     }
   }
 
-  const originalFanout = node._fanout.bind(node);
-  node._fanout = async (channelHash, innerBlob) => {
-    await originalFanout(channelHash, innerBlob);
+  const originalFanout = node._fanoutPost.bind(node);
+  node._fanoutPost = async (channelHash, post) => {
+    await originalFanout(channelHash, post);
     const isOurChannel =
       channelHash &&
       channelHash.length === DESTINATION_HASH_BYTES &&
       deps.toHex(channelHash) === expectedChannelHex;
-    // The local subscription makes `originalFanout` defer this blob for local
-    // delivery (the local `rfed.delivery` is never announced in-process, so
-    // `isOnline` is false and live delivery is never attempted). We deliver
-    // in-process below instead, so drain the just-enqueued copy to keep the
-    // deferred queue (and its on-disk persistence) free of stale backlog.
-    if (
-      isOurChannel &&
-      localSubscriberHash &&
-      node.deferred &&
-      typeof node.deferred.drain === "function"
-    ) {
+    // The local subscription makes `originalFanout` defer this post for the
+    // local device (it never holds a link, so the live push is skipped). We
+    // deliver in-process below instead, so drop the just-enqueued copy to
+    // keep the deferred queue (and its on-disk persistence) free of a stale,
+    // never-pulled backlog.
+    if (isOurChannel && deviceAddress && node.deferred) {
       try {
-        node.deferred.drain(localSubscriberHash);
+        node.deferred.dropDevice(deviceAddress);
       } catch {
         /* best effort */
       }
     }
     // Decode and dispatch to the telemetry handler. The node's own echo is
     // dropped downstream by the self-identity guard; a malformed/foreign
-    // blob is logged and never throws.
+    // post is logged and never throws.
     if (!isOurChannel) {
       return;
     }
     try {
       const decoded = await unwrapChannelMessage({
-        innerBlob,
+        innerBlob: post,
         channelIdentity,
         channelDeliveryHash,
+        rns: node.rns,
       });
       onMessage({
         ...decoded,
@@ -854,20 +805,13 @@ async function setupEmbeddedRFedClient(
   return {
     teardown: () => {
       // Remove the own property so the prototype method is used again.
-      delete node._fanout;
+      delete node._fanoutPost;
       // Drop the local subscription we registered so it doesn't linger (e.g.
-      // across a reconfigure), inflating the count or pulling blobs the
+      // across a reconfigure), inflating the count or queueing posts the
       // client no longer consumes.
-      if (
-        localSubscriberHash &&
-        node.subscriptions &&
-        typeof node.subscriptions.unsubscribe === "function"
-      ) {
+      if (deviceAddress && node.subscriptions) {
         try {
-          node.subscriptions.unsubscribe(
-            localSubscriberHash,
-            expectedChannelHash,
-          );
+          node.subscriptions.unsubscribe(deviceAddress, expectedChannelHash);
         } catch {
           /* best effort */
         }
@@ -880,7 +824,7 @@ module.exports = {
   deps,
   SCHEMA_VERSION,
   DEFAULT_CHANNEL,
-  DEFAULT_SUBSCRIBE_INTERVAL_MS,
+  DEFAULT_PULL_INTERVAL_MS,
   effectiveChannel,
   encodeShipTelemetry,
   decodeShipTelemetry,
@@ -889,7 +833,7 @@ module.exports = {
   handleInboundShipTelemetry,
   makeShipTelemetryPublisher,
   makeEmbeddedShipTelemetryPublisher,
-  pullDeferredMessages,
+  drainDeferredMessages,
   setupRFed,
   setupEmbeddedRFedClient,
 };

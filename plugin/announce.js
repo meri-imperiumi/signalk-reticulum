@@ -44,16 +44,12 @@
  *   - The NomadNet site handle (as returned by {@link setupNomadNet}), or
  *   null/undefined when the site is disabled. Re-announced via
  *   `nomadnet.destination.announce()`.
- * @param {{deliveryDest?:{announce:(()=>Promise<void>)|(()=>void)}}} [handles.rfed]
- *   - The external RFed client (as returned by {@link setupRFed}), or
- *   null/undefined when RFed runs embedded or is disabled. Re-announced via
- *   `rfed.deliveryDest.announce()` so the federation node keeps treating us
- *   as a live subscriber.
  * @param {{announce:(()=>Promise<void>)|(()=>void)}} [handles.embeddedRfed]
  *   - The embedded RFed federation node (as returned by {@link
  *   setupEmbeddedRFedNode}), or null/undefined when none is running.
- *   Re-announced via `node.announce()` (announces `rfed.node` + all service
- *   destinations).
+ *   Re-announced via `node.announce()` (announces the node's `rfed.link`
+ *   destination). An external RFed client needs no announce of its own: the
+ *   v3 device has no destination, it speaks on the node's link.
  * @param {{announcePropagationNode:(()=>Promise<void>)|(()=>void)}} [handles.propagationLxmf]
  *   - The LXMRouter running an embedded propagation node, or null/undefined
  *   when none is running. Re-announced via
@@ -63,7 +59,7 @@
  * @returns {Promise<number>} The number of destinations re-announced.
  */
 async function triggerAnnounce(
-  { lxmf, displayName, nomadnet, rfed, embeddedRfed, propagationLxmf } = {},
+  { lxmf, displayName, nomadnet, embeddedRfed, propagationLxmf } = {},
   log,
 ) {
   const debug = typeof log === "function" ? log : () => {};
@@ -91,17 +87,6 @@ async function triggerAnnounce(
       );
     } catch (e) {
       debug(`Failed to re-announce nomadnetwork.node: ${e.message}`);
-    }
-  }
-
-  const rfedDelivery = rfed && rfed.deliveryDest;
-  if (rfedDelivery && typeof rfedDelivery.announce === "function") {
-    try {
-      await rfedDelivery.announce();
-      announced += 1;
-      debug("Re-announced rfed.delivery destination (connectivity trigger)");
-    } catch (e) {
-      debug(`Failed to re-announce rfed.delivery: ${e.message}`);
     }
   }
 

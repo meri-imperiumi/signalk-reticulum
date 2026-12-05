@@ -4,10 +4,9 @@ const assert = require("node:assert/strict");
 const { Reticulum, Identity, toHex, fromHex } = require("@reticulum/core");
 const {
   RFedNode,
-  BlobStore,
+  ItemStore,
   SubscriptionTable,
   DeferredQueue,
-  NotifyRegistry,
 } = require("@reticulum/rfed");
 const rfed = require("../plugin/rfed");
 const { disableReticulumStamps } = require("./helpers/reticulum-stamps.js");
@@ -451,67 +450,86 @@ test("handleInboundShipTelemetry is a no-op without app.handleMessage", async ()
 test("makeShipTelemetryPublisher wraps the snapshot in FIELD_TELEMETRY and publishes it", async () => {
   const calls = [];
   const fakeClient = {
-    async publish(nodeHash, channel, message) {
-      calls.push({ nodeHash, channel, message });
+    async publish(channel, message) {
+      calls.push({ channel, message });
     },
   };
-  const NODE = "ab".repeat(16);
   const publish = makeShipTelemetryPublisher(
     fakeClient,
-    NODE,
     "public.signalk.vessels",
   );
   const packed = encodeShipTelemetry(fullReadings());
   await publish(packed);
   assert.equal(calls.length, 1);
-  assert.deepEqual([...calls[0].nodeHash], [...fromHex(NODE)]);
   assert.equal(calls[0].channel, "public.signalk.vessels");
   const fields = calls[0].message.fields;
   assert.ok(fields instanceof Map);
   assert.deepEqual(fields.get(FIELD_TELEMETRY), packed);
   // No-op when there is nothing to publish / no client.
   await publish(null);
-  await makeShipTelemetryPublisher(null, NODE, "x")(packed);
+  await makeShipTelemetryPublisher(null, "x")(packed);
   assert.equal(calls.length, 1);
 });
 
 // --- setupRFed (with a fake client) ----------------------------------------
 
-test("setupRFed announces the delivery destination, subscribes and re-subscribes, and tears down", async () => {
-  const listenCalls = [];
-  const subscribeCalls = [];
-  /** A minimal RFedClient fake that fires subscribe immediately + on a timer. */
-  class FakeRFedClient {
-    constructor({ identity, rns }) {
-      this.identity = identity;
-      this.rns = rns;
-    }
-    async listen(onMessage) {
-      listenCalls.push(onMessage);
-      // Mirror the real RFedClient: listen() creates and announces the
-      // rfed.delivery destination, exposing it for re-announce / app_data.
-      this.deliveryDest = {
-        // Simulate the LXMF app_data an identity shared with the LXMRouter
-        // would otherwise leave inherited on the destination.
-        appData: "inherited-lxmf-appdata",
-        announceCalls: 0,
-        announce() {
-          this.announceCalls += 1;
-          return Promise.resolve();
-        },
-      };
-      return fromHex("11".repeat(16));
-    }
-    async subscribe(nodeHash, channel) {
-      subscribeCalls.push({ nodeHash, channel });
-      return { ok: true, stampCost: 0 };
-    }
+/** A minimal RFedClient fake modelling the v3 link session lifecycle. */
+class FakeRFedClient {
+  constructor() {
+    this.link = null;
+    this.helloDone = false;
+    this.connectCalls = 0;
+    this.helloCalls = 0;
+    this.subscribeCalls = [];
+    this.closeCalls = 0;
+    this.onMessage = null;
+    /** When set, the first connect() rejects (node identity not yet known). */
+    this.failFirstConnect = false;
   }
+  async connect(nodeHash) {
+    this.connectCalls += 1;
+    this.lastNodeHash = nodeHash;
+    if (this.failFirstConnect && this.connectCalls === 1) {
+      throw new Error("rfed node identity unknown; wait for its announce");
+    }
+    this.link = {
+      closeListeners: [],
+      addEventListener(type, fn) {
+        if (type === "close") this.closeListeners.push(fn);
+      },
+      _close() {
+        for (const fn of this.closeListeners) fn();
+      },
+    };
+  }
+  async hello() {
+    this.helloCalls += 1;
+    this.helloDone = true;
+    return { channels: [] };
+  }
+  async subscribe(channel, wake = false) {
+    this.subscribeCalls.push({ channel, wake });
+    return true;
+  }
+  async pullAll(channel) {
+    return 0;
+  }
+  async close() {
+    this.closeCalls += 1;
+    if (this.link) {
+      this.link._close();
+      this.link = null;
+    }
+    this.helloDone = false;
+  }
+}
+
+test("setupRFed connects, hellos and subscribes, maintains the session, and tears down", async () => {
   const realClient = rfed.deps.RFedClient;
   rfed.deps.RFedClient = FakeRFedClient;
   try {
     const identity = await Identity.generate();
-    const rns = { transport: { bindLocalDestination() {} } };
+    const rns = { transport: {} };
     const onMessage = () => {};
     const setup = await setupRFed(
       rns,
@@ -519,36 +537,42 @@ test("setupRFed announces the delivery destination, subscribes and re-subscribes
       {
         nodeHashHex: "cd".repeat(16),
         channel: "public.signalk.vessels",
-        subscribeIntervalMs: 5,
+        sessionIntervalMs: 5,
+        pullIntervalMs: 5,
       },
       onMessage,
       () => {},
     );
-    assert.equal(listenCalls.length, 1);
-    assert.equal(listenCalls[0], onMessage);
-    assert.equal(setup.deliveryHashHex, "11".repeat(16));
-    // The inherited LXMF app_data is cleared so the bare rfed.delivery
-    // destination announces with no app_data, matching a standalone client.
-    assert.ok(setup.client.deliveryDest, "deliveryDest exposed by listen()");
-    assert.deepEqual(
-      [...setup.client.deliveryDest.appData],
-      [],
-      "rfed.delivery app_data cleared (no LXMF contamination)",
-    );
-    // No announce timer was started (no announceIntervalMs given), so the
-    // single announce listen() did is all there is.
-    assert.equal(setup.client.deliveryDest.announceCalls, 0);
-    // Immediate subscribe fired synchronously after listen.
-    assert.ok(subscribeCalls.length >= 1);
-    assert.equal(subscribeCalls[0].channel, "public.signalk.vessels");
-    // Let the periodic re-subscribe fire at least once.
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.ok(subscribeCalls.length >= 2);
+    const client = setup.client;
+    assert.ok(client instanceof FakeRFedClient);
+    // The node hash travels to connect() as raw bytes.
+    assert.deepEqual([...client.lastNodeHash], [...fromHex("cd".repeat(16))]);
+    assert.equal(client.connectCalls, 1);
+    assert.equal(client.helloCalls, 1);
+    assert.equal(client.helloDone, true);
+    // The live-push callback is wired before the first post can arrive.
+    assert.equal(client.onMessage, onMessage);
+    assert.equal(client.subscribeCalls.length, 1);
+    assert.equal(client.subscribeCalls[0].channel, "public.signalk.vessels");
+
+    // A dropped link is re-established (connect + hello + subscribe again).
+    client.link._close(); // the client clears link/helloDone on close
+    client.link = null;
+    client.helloDone = false;
+    await waitFor(() => client.subscribeCalls.length >= 2);
+    assert.equal(client.connectCalls, 2, "reconnected after the link dropped");
+    assert.equal(client.helloCalls, 2, "re-helloed after the link dropped");
+
+    // Teardown closes the link and stops both timers.
     setup.teardown();
-    const countAtTeardown = subscribeCalls.length;
+    assert.equal(client.closeCalls, 1);
+    const counts = {
+      subscribe: client.subscribeCalls.length,
+      connect: client.connectCalls,
+    };
     await new Promise((resolve) => setTimeout(resolve, 20));
-    assert.equal(subscribeCalls.length, countAtTeardown); // no more after teardown
-    assert.ok(setup.client instanceof FakeRFedClient);
+    assert.equal(client.subscribeCalls.length, counts.subscribe);
+    assert.equal(client.connectCalls, counts.connect);
   } finally {
     rfed.deps.RFedClient = realClient;
   }
@@ -568,117 +592,84 @@ test("setupRFed requires a node hash and channel", async () => {
   );
 });
 
-test("setupRFed re-announces rfed.delivery on the announce interval and stops on teardown", async () => {
-  /** A fake whose deliveryDest records every announce() call. */
-  class FakeRFedClient {
-    async listen() {
-      this.deliveryDest = {
-        appData: "inherited",
-        announceCalls: 0,
-        announce() {
-          this.announceCalls += 1;
-          return Promise.resolve();
-        },
-      };
-      return fromHex("11".repeat(16));
-    }
-    async subscribe() {
-      return { ok: true, stampCost: 0 };
-    }
-  }
+test("setupRFed retries until the node's announce is heard (best-effort start)", async () => {
   const realClient = rfed.deps.RFedClient;
-  rfed.deps.RFedClient = FakeRFedClient;
-  try {
-    const identity = await Identity.generate();
-    const setup = await setupRFed(
-      { transport: { bindLocalDestination() {} } },
-      identity,
-      {
-        nodeHashHex: "cd".repeat(16),
-        channel: "public.signalk.vessels",
-        announceIntervalMs: 5,
-        subscribeIntervalMs: 1000,
-      },
-      () => {},
-      () => {},
-    );
-    // No immediate announce beyond the one listen() did (the loop fires on
-    // the interval, not at start, so airtime isn't wasted on a duplicate).
-    assert.equal(setup.client.deliveryDest.announceCalls, 0);
-    await waitFor(() => setup.client.deliveryDest.announceCalls >= 2);
-    const countAtTeardown = setup.client.deliveryDest.announceCalls;
-    setup.teardown();
-    await new Promise((resolve) => setTimeout(resolve, 18));
-    assert.equal(
-      setup.client.deliveryDest.announceCalls,
-      countAtTeardown,
-      "no more re-announces after teardown",
-    );
-  } finally {
-    rfed.deps.RFedClient = realClient;
-  }
-});
-
-test("setupRFed clears the inherited LXMF app_data on rfed.delivery even when listen fails", async () => {
-  // When listen() throws, deliveryDest is never created, so setupRFed must
-  // not crash trying to clear app_data — and no announce timer starts.
-  class FakeRFedClient {
-    async listen() {
-      throw new Error("listen boom");
-    }
-    async subscribe() {
-      throw new Error("subscribe boom");
+  class FlakyFirstConnectClient extends FakeRFedClient {
+    async connect(nodeHash) {
+      this.connectCalls += 1;
+      this.lastNodeHash = nodeHash;
+      if (this.connectCalls === 1) {
+        throw new Error("rfed node identity unknown; wait for its announce");
+      }
+      await super.connect(nodeHash);
     }
   }
-  const realClient = rfed.deps.RFedClient;
-  rfed.deps.RFedClient = FakeRFedClient;
-  try {
-    const identity = await Identity.generate();
-    const setup = await setupRFed(
-      { transport: { bindLocalDestination() {} } },
-      identity,
-      {
-        nodeHashHex: "cd".repeat(16),
-        channel: "public.signalk.vessels",
-        announceIntervalMs: 5,
-      },
-      () => {},
-      () => {},
-    );
-    assert.equal(setup.deliveryHashHex, "");
-    setup.teardown();
-  } finally {
-    rfed.deps.RFedClient = realClient;
-  }
-});
-
-test("setupRFed keeps coming up when listen/subscribe fail (best-effort)", async () => {
-  class FakeRFedClient {
-    async listen() {
-      throw new Error("listen boom");
-    }
-    async subscribe() {
-      throw new Error("subscribe boom");
-    }
-  }
-  const realClient = rfed.deps.RFedClient;
-  rfed.deps.RFedClient = FakeRFedClient;
+  rfed.deps.RFedClient = FlakyFirstConnectClient;
   const debugs = [];
   try {
     const identity = await Identity.generate();
     const setup = await setupRFed(
-      { transport: { bindLocalDestination() {} } },
+      { transport: {} },
       identity,
-      { nodeHashHex: "cd".repeat(16), channel: "public.signalk.vessels" },
+      {
+        nodeHashHex: "cd".repeat(16),
+        channel: "public.signalk.vessels",
+        sessionIntervalMs: 5,
+      },
       () => {},
       (m) => debugs.push(m),
     );
-    assert.ok(debugs.some((m) => /rfed listen failed/.test(m)));
-    assert.ok(debugs.some((m) => /rfed subscribe .* failed/.test(m)));
+    const client = setup.client;
+    // First connect failed (node identity unknown); the session timer
+    // retries until it succeeds.
+    assert.ok(debugs.some((m) => /not established/.test(m)));
+    await waitFor(() => client.subscribeCalls.length >= 1);
+    assert.equal(client.connectCalls >= 2, true);
+    assert.equal(client.helloDone, true);
     setup.teardown();
   } finally {
     rfed.deps.RFedClient = realClient;
   }
+});
+
+test("drainDeferredMessages pulls queued posts through client.pullAll", async () => {
+  class FakeDrainClient {
+    constructor(total) {
+      this.total = total;
+      this.channelCalls = [];
+    }
+    async pullAll(channel) {
+      this.channelCalls.push(channel);
+      return this.total;
+    }
+  }
+  const client = new FakeDrainClient(3);
+  const logs = [];
+  const total = await rfed.drainDeferredMessages(
+    client,
+    "public.signalk.vessels",
+    (m) => logs.push(m),
+  );
+  assert.equal(total, 3);
+  assert.deepEqual(client.channelCalls, ["public.signalk.vessels"]);
+  assert.ok(logs.some((m) => /Drained 3 queued post/.test(m)));
+
+  // A failing pull is logged and reported as 0 — never thrown.
+  class BrokenClient {
+    async pullAll() {
+      throw new Error("pull boom");
+    }
+  }
+  const logs2 = [];
+  assert.equal(
+    await rfed.drainDeferredMessages(new BrokenClient(), "c", (m) =>
+      logs2.push(m),
+    ),
+    0,
+  );
+  assert.ok(logs2.some((m) => /RFed pull failed: pull boom/.test(m)));
+  // A null client is a no-op.
+  assert.equal(await rfed.drainDeferredMessages(null, "c"), 0);
 });
 
 // --- embedded RFed node (real in-process RFedNode) -------------------------
@@ -686,10 +677,10 @@ test("setupRFed keeps coming up when listen/subscribe fail (best-effort)", async
 // The embedded node and its "client" share one Reticulum instance and
 // identity, so the link-based RFedClient used for a *remote* node can't reach
 // the local destination. These smoketests exercise the in-process wiring
-// (transmit via direct ingest, receive via a fanout tap) against a REAL
-// RFedNode + Reticulum — no fakes — to prove the embedded node behaves like a
-// normal federation node: blobs are stored and (when there are subscribers)
-// would fan out over the mesh, and inbound blobs reach the telemetry handler.
+// (transmit via direct ingest, receive via a Channel Fanout tap) against a
+// REAL RFedNode + Reticulum — no fakes — to prove the embedded node behaves
+// like a normal federation node: posts are stored and fanned out, and inbound
+// posts reach the telemetry handler.
 
 /** Builds a real in-process RFedNode (stamp-cost disabled) for smoketesting. */
 async function makeEmbeddedNode() {
@@ -699,10 +690,9 @@ async function makeEmbeddedNode() {
     identity,
     rns,
     stores: {
-      blobStore: new BlobStore(),
+      itemStore: new ItemStore(),
       subscriptions: new SubscriptionTable(),
       deferred: new DeferredQueue(),
-      notify: new NotifyRegistry(),
     },
     // No PoW stamp required so smoketests can publish without mining a stamp.
     config: { name: "rfed", stampCost: 0, stampFlexibility: 0 },
@@ -711,8 +701,8 @@ async function makeEmbeddedNode() {
   return { rns, identity, node };
 }
 
-/** Wraps a packed snapshot as a SEND payload from `senderIdentity` on `channel`. */
-async function wrapRemoteSendPayload(channel, senderIdentity, packed) {
+/** Wraps a packed snapshot as a v3 post (inner blob) from `senderIdentity`. */
+async function wrapRemotePost(channel, senderIdentity, packed) {
   const { deriveChannel, deliveryHashFor } = require("@reticulum/rfed");
   const { wrapChannelMessage } = require("@reticulum/rfed");
   const { identity: channelIdentity } = await deriveChannel(channel);
@@ -724,17 +714,33 @@ async function wrapRemoteSendPayload(channel, senderIdentity, packed) {
     content: "",
     fields: new Map([[FIELD_TELEMETRY, packed]]),
   });
-  const { rfedPayload } = await wrapChannelMessage({
+  const { innerBlob } = await wrapChannelMessage({
     channelIdentity,
     senderIdentity,
     senderLxmDeliveryHash,
     lxmMessage: message,
-    stampCost: null,
   });
-  return rfedPayload;
+  return innerBlob;
 }
 
-test("makeEmbeddedShipTelemetryPublisher stores the blob in the embedded node", async () => {
+/**
+ * Simulates a remote boat's publish arriving at the node the way the trusted
+ * ingest path does: store the post under its derived content id, then fan it
+ * out (RFed §4.2–§4.3, without the link/stamp gates a remote caller passes).
+ */
+async function ingestRemotePost(node, channel, senderIdentity, packed) {
+  const { ItemStore, deriveChannel } = require("@reticulum/rfed");
+  const post = await wrapRemotePost(channel, senderIdentity, packed);
+  const { channelHash } = await deriveChannel(channel);
+  const id = await ItemStore.itemId(channelHash, post);
+  if (!node.itemStore.remembers(id)) {
+    await node.itemStore.put(channelHash, post, null, 0);
+  }
+  await node._fanoutPost(channelHash, post);
+  return post;
+}
+
+test("makeEmbeddedShipTelemetryPublisher stores the post in the embedded node", async () => {
   const { rns, identity, node } = await makeEmbeddedNode();
   try {
     const publish = makeEmbeddedShipTelemetryPublisher(
@@ -742,20 +748,20 @@ test("makeEmbeddedShipTelemetryPublisher stores the blob in the embedded node", 
       identity,
       DEFAULT_CHANNEL,
     );
-    assert.equal(node.blobStore.allMessageIds().length, 0);
+    assert.equal(node.itemStore.entriesOldestFirst().length, 0);
     await publish(encodeShipTelemetry(fullReadings()));
-    // Direct ingest stores the blob — surfaced as `rfedBlobsStored` in status.
-    assert.equal(node.blobStore.allMessageIds().length, 1);
-    // A no-op publish (nothing to send) does not store a second blob.
+    // Direct ingest stores the post — surfaced as `rfedPostsStored` in status.
+    assert.equal(node.itemStore.entriesOldestFirst().length, 1);
+    // A no-op publish (nothing to send) does not store a second post.
     await publish(null);
-    assert.equal(node.blobStore.allMessageIds().length, 1);
+    assert.equal(node.itemStore.entriesOldestFirst().length, 1);
   } finally {
     await node.stop();
     await rns.stop();
   }
 });
 
-test("setupEmbeddedRFedClient decodes blobs the node ingests (simulated remote publish)", async () => {
+test("setupEmbeddedRFedClient decodes posts the node ingests (simulated remote publish)", async () => {
   const { rns, identity, node } = await makeEmbeddedNode();
   try {
     const received = [];
@@ -766,22 +772,22 @@ test("setupEmbeddedRFedClient decodes blobs the node ingests (simulated remote p
       () => {},
       identity,
     );
-    // Passing the identity registers a local subscription so peer sync pulls
-    // the channel; the count reflects it and teardown removes it.
-    assert.equal(node.subscriptions.length, 1);
-    // Simulate a remote boat's SEND payload arriving at the publish dest.
+    // Passing the identity registers a local subscription (keyed by the
+    // Device Address, the identity's lxmf.delivery hash) so the node both
+    // serves and subscribes to the channel; teardown removes it.
+    assert.equal(node.subscriptions.exportRecords().length, 1);
+    // Simulate a remote boat's post arriving at the node.
     const remote = await Identity.generate();
-    const packed = encodeShipTelemetry(fullReadings());
-    const payload = await wrapRemoteSendPayload(
+    await ingestRemotePost(
+      node,
       DEFAULT_CHANNEL,
       remote,
-      packed,
+      encodeShipTelemetry(fullReadings()),
     );
-    await node._handleSend(payload);
-    // The local subscription makes _fanout defer the blob for local delivery,
-    // but the wrapper drains it (we deliver in-process), so the deferred
-    // queue stays clean — no stale, never-pulled backlog accumulates.
-    assert.equal(node.deferred.totalLen(), 0);
+    // The local subscription makes _fanoutPost defer the post for local
+    // delivery, but the wrapper drops it (we deliver in-process), so the
+    // per-device queue stays clean — no stale, never-pulled backlog.
+    assert.equal(node.deferred.exportRecords().length, 0);
 
     assert.equal(received.length, 1);
     const decoded = received[0];
@@ -799,7 +805,7 @@ test("setupEmbeddedRFedClient decodes blobs the node ingests (simulated remote p
     assert.equal(doc.vessel.mmsi, "230001234");
     client.teardown();
     // Teardown removes the local subscription we registered.
-    assert.equal(node.subscriptions.length, 0);
+    assert.equal(node.subscriptions.exportRecords().length, 0);
   } finally {
     await node.stop();
     await rns.stop();
@@ -817,7 +823,7 @@ test("setupEmbeddedRFedClient delivers the node's own echo (self-identity guard 
       () => {},
       identity,
     );
-    assert.equal(node.subscriptions.length, 1);
+    assert.equal(node.subscriptions.exportRecords().length, 1);
     const publish = makeEmbeddedShipTelemetryPublisher(
       node,
       identity,
@@ -850,28 +856,28 @@ test("setupEmbeddedRFedClient teardown restores the original fanout (no more del
       () => {},
       identity,
     );
-    assert.equal(node.subscriptions.length, 1);
+    assert.equal(node.subscriptions.exportRecords().length, 1);
     client.teardown();
     // Teardown removes the local subscription, so the channel has no
     // subscribers again — matching the pre-setup state.
-    assert.equal(node.subscriptions.length, 0);
+    assert.equal(node.subscriptions.exportRecords().length, 0);
     const remote = await Identity.generate();
-    const payload = await wrapRemoteSendPayload(
+    await ingestRemotePost(
+      node,
       DEFAULT_CHANNEL,
       remote,
       encodeShipTelemetry(fullReadings()),
     );
-    await node._handleSend(payload);
     assert.equal(received.length, 0);
-    // The blob is still stored (ingest is independent of the receive tap).
-    assert.equal(node.blobStore.allMessageIds().length, 1);
+    // The post is still stored (ingest is independent of the receive tap).
+    assert.equal(node.itemStore.entriesOldestFirst().length, 1);
   } finally {
     await node.stop();
     await rns.stop();
   }
 });
 
-test("setupEmbeddedRFedClient ignores blobs for a different channel", async () => {
+test("setupEmbeddedRFedClient ignores posts for a different channel", async () => {
   const { rns, identity, node } = await makeEmbeddedNode();
   try {
     const received = [];
@@ -886,12 +892,12 @@ test("setupEmbeddedRFedClient ignores blobs for a different channel", async () =
     // Publish on a different channel; the tap must skip it without throwing.
     const other = "private.fleet.alpha";
     const remote = await Identity.generate();
-    const payload = await wrapRemoteSendPayload(
+    await ingestRemotePost(
+      node,
       other,
       remote,
       encodeShipTelemetry(fullReadings()),
     );
-    await node._handleSend(payload);
     assert.equal(received.length, 0);
     client.teardown();
   } finally {
@@ -900,19 +906,15 @@ test("setupEmbeddedRFedClient ignores blobs for a different channel", async () =
   }
 });
 
-test("setupEmbeddedRFedClient registers a local subscription so peer sync pulls the channel", async () => {
+test("setupEmbeddedRFedClient registers the local device so the fanout queues for it", async () => {
   const { rns, identity, node } = await makeEmbeddedNode();
   try {
-    const { deriveChannel } = require("@reticulum/rfed");
-    const { gapFromPeer } = require("@reticulum/rfed");
-    const { BlobStore } = require("@reticulum/rfed");
+    const { deriveChannel, deliveryHashFor } = require("@reticulum/rfed");
     const { channelHash } = await deriveChannel(DEFAULT_CHANNEL);
-    const channelHex = toHex(channelHash);
 
-    // Before the client is wired up the channel has no subscribers, so peer
-    // sync's `gapFromPeer` would request nothing for it even if a peer held
-    // a telemetry blob — the bug this test pins down.
-    assert.equal(node.subscriptions.subscribedChannelHashes().length, 0);
+    // Before the client is wired up the channel has no subscribers, so the
+    // fanout has nobody to serve for it.
+    assert.equal(node.subscriptions.subscribersFor(channelHash).length, 0);
 
     const client = await setupEmbeddedRFedClient(
       node,
@@ -921,53 +923,28 @@ test("setupEmbeddedRFedClient registers a local subscription so peer sync pulls 
       () => {},
       identity,
     );
-    // The local client is now registered as a subscriber: the channel
-    // appears in `subscribedChannelHashes()` (the set peer sync filters on)
-    // and the status count reflects it.
-    assert.equal(node.subscriptions.length, 1);
-    const subscribed = node.subscriptions.subscribedChannelHashes();
-    assert.equal(subscribed.length, 1);
-    assert.equal(toHex(subscribed[0]), channelHex);
+    // The local device (its lxmf.delivery Device Address) is now registered
+    // as a subscriber of the channel.
+    const subscribers = node.subscriptions.subscribersFor(channelHash);
+    assert.equal(subscribers.length, 1);
+    const deviceAddress = await deliveryHashFor(identity);
+    assert.equal(toHex(subscribers[0].deviceAddress), toHex(deviceAddress));
 
-    // Ingest a blob (simulated remote publish) the way peer sync surfaces one.
-    // It lands in the store and is fanned out; the wrapper delivers it
-    // in-process and drains the deferred copy.
+    // The subscription makes the fanout queue posts for the local device;
+    // the wrapper drops the just-enqueued copy (we deliver in-process), so
+    // no stale backlog accumulates while the client is wired up.
     const remote = await Identity.generate();
-    await node._handleSend(
-      await wrapRemoteSendPayload(
-        DEFAULT_CHANNEL,
-        remote,
-        encodeShipTelemetry(fullReadings()),
-      ),
+    await ingestRemotePost(
+      node,
+      DEFAULT_CHANNEL,
+      remote,
+      encodeShipTelemetry(fullReadings()),
     );
-    assert.equal(node.deferred.totalLen(), 0);
+    assert.equal(node.deferred.exportRecords().length, 0);
 
-    // `gapFromPeer` is the pure function `syncWithPeer` uses to decide which
-    // of a peer's blobs to request. With the subscription registered, a peer
-    // holding this blob would have it requested (sync pulls the channel);
-    // without the subscription it returns nothing.
-    const manifest = node.blobStore.manifest();
-    assert.equal(manifest.length, 1);
-    assert.equal(toHex(manifest[0][0]), channelHex);
-    const wanted = gapFromPeer(
-      manifest,
-      new BlobStore(),
-      node.subscriptions.subscribedChannelHashes(),
-    );
-    assert.equal(wanted.length, 1);
-    assert.equal(toHex(wanted[0]), toHex(manifest[0][1]));
-
-    // Teardown drops the subscription so the channel is no longer pulled.
+    // Teardown drops the subscription so the fanout no longer queues for us.
     client.teardown();
-    assert.equal(node.subscriptions.subscribedChannelHashes().length, 0);
-    assert.equal(
-      gapFromPeer(
-        manifest,
-        new BlobStore(),
-        node.subscriptions.subscribedChannelHashes(),
-      ).length,
-      0,
-    );
+    assert.equal(node.subscriptions.subscribersFor(channelHash).length, 0);
   } finally {
     await node.stop();
     await rns.stop();

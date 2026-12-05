@@ -100,7 +100,7 @@ function getInterfaceStats(iface) {
  *   configured or auto-discovered *external* LXMF propagation node this
  *   plugin uses as a store-and-forward client (null when none/unknown);
  *   only surfaced when no embedded propagation node is running
- * @returns {Promise<{identityHash: string, displayName: string, interfaces: object[], interfacesFailed: object[], links: number, destinationsKnown: number, stampsGeneration: boolean, stampsDestinationValue: number|null, stampsEnforce: boolean, stampsRequiredValue: number|null, destinationsOwned: number, destinationsStamped: number, interfacesConnected: number, bytesReceived: number, bytesTransmitted: number, resourcesOutgoing: number, resourcesIncoming: number, pendingRequests: number, pendingLinkProofs: number, splitResources: number, failedSplitResources: number, heapUsedBytes: number, lxmfPropagationNode: string|null, rfedNode: string|null, embeddedPropagationRunning: boolean, lxmfPropagationStored: number, embeddedRfedRunning: boolean, rfedBlobsStored: number, rfedSubscriptions: number}>}
+ * @returns {Promise<{identityHash: string, displayName: string, interfaces: object[], interfacesFailed: object[], links: number, destinationsKnown: number, stampsGeneration: boolean, stampsDestinationValue: number|null, stampsEnforce: boolean, stampsRequiredValue: number|null, destinationsOwned: number, destinationsStamped: number, interfacesConnected: number, bytesReceived: number, bytesTransmitted: number, resourcesOutgoing: number, resourcesIncoming: number, pendingRequests: number, pendingLinkProofs: number, splitResources: number, failedSplitResources: number, heapUsedBytes: number, lxmfPropagationNode: string|null, rfedNode: string|null, embeddedPropagationRunning: boolean, lxmfPropagationStored: number, embeddedRfedRunning: boolean, rfedPostsStored: number, rfedSubscriptions: number}>}
  */
 async function getStatus(
   rns,
@@ -232,17 +232,19 @@ async function getStatus(
   }
 
   // Get RFed node stats and destination hash
-  let rfedBlobsStored = 0;
+  let rfedPostsStored = 0;
   let rfedSubscriptions = 0;
   let rfedNodeHash = null;
   if (embeddedRfedRunning) {
-    rfedBlobsStored = _embeddedRfed?.blobStore?.allMessageIds
-      ? _embeddedRfed.blobStore.allMessageIds().length || 0
+    rfedPostsStored = _embeddedRfed?.itemStore?.entriesOldestFirst
+      ? _embeddedRfed.itemStore.entriesOldestFirst().length || 0
       : 0;
-    rfedSubscriptions = _embeddedRfed?.subscriptions?.length || 0;
-    // The RFed node's destination hash is its own `rfed.node` aspect hash
-    // (the canonical node identifier remote clients use), not the LXMF
-    // delivery hash of its identity.
+    rfedSubscriptions = _embeddedRfed?.subscriptions?.exportRecords
+      ? _embeddedRfed.subscriptions.exportRecords().length || 0
+      : 0;
+    // The RFed node's destination hash is its `rfed.link` aspect hash (the
+    // only destination a v3 node announces and the one remote devices link
+    // to), not the LXMF delivery hash of its identity.
     try {
       rfedNodeHash = _embeddedRfed?.nodeHash
         ? toHex(_embeddedRfed.nodeHash)
@@ -284,7 +286,7 @@ async function getStatus(
     embeddedPropagationRunning,
     lxmfPropagationStored,
     embeddedRfedRunning,
-    rfedBlobsStored,
+    rfedPostsStored,
     rfedSubscriptions,
   };
 }
@@ -545,8 +547,8 @@ async function formatStatusValues(
       value: status.embeddedRfedRunning,
     },
     {
-      path: "communication.reticulum.rfedBlobsStored",
-      value: status.rfedBlobsStored,
+      path: "communication.reticulum.rfedPostsStored",
+      value: status.rfedPostsStored,
     },
     {
       path: "communication.reticulum.rfedSubscriptions",
@@ -805,11 +807,11 @@ function getStatusMetadata() {
       },
     },
     {
-      path: "communication.reticulum.rfedBlobsStored",
+      path: "communication.reticulum.rfedPostsStored",
       value: {
-        displayName: "RFed stored blobs",
+        displayName: "RFed stored posts",
         description:
-          "Number of blobs stored in the embedded RFed federation node",
+          "Number of channel posts stored in the embedded RFed federation node",
         units: "count",
       },
     },
