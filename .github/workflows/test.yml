@@ -17,10 +17,15 @@ jobs:
         node-version: ${{ matrix.node-version }}
     - run: npm install
     - name: Install Python RNS/LXMF for the interop smoketest
-      # Deliberately pinned: these are the versions the interop gate was
-      # validated against. Bumping them is a deliberate interop decision,
-      # not something CI should pick up silently.
-      run: python3 -m pip install --user --break-system-packages rns==1.5.4 lxmf==1.0.1
+      # The interop gate runs against the current mesh: RNS 1.6.2 introduced
+      # the enforced stamped wire path (stamped announces/path requests/link
+      # requests, enforcement on), and that is what the gate must exercise —
+      # 1.6.2 is the validated floor, newer releases flow in automatically
+      # (and break CI loudly if they break the wire path). The test lowers
+      # the mining target and required cost to 16.0 on the Python side; the
+      # plugin mirrors it via its config. Pre-1.6 compatibility is not gated
+      # here — it is covered by the stamps.enforce opt-out in production.
+      run: python3 -m pip install --user --break-system-packages "rns>=1.6.2" "lxmf>=1.0.1"
     - run: npm test
       env:
         CI: true

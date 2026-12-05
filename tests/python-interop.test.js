@@ -385,16 +385,22 @@ test("crew delivery interop against a real Python rnsd and LXMF client", {
   try {
     plugin = makePlugin(app);
     await plugin.start({
-      // On 1.6+ this test exists to exercise the stamped wire path: opt the
-      // plugin's stamp emission back in (the plugin config defaults it off
-      // while upstream mines announce stamps on the main thread). The mining
-      // targets are lowered to match the Python side's 16.0 (emission AND
-      // the required announce value — with RNS 1.6.2 enforcement on, an
-      // announce stamped below the required value is dropped).
+      // The plugin owns the process-global stamp knobs on every start, so
+      // this test must pass them explicitly (the helper-level
+      // disableReticulumStamps() is overwritten here). On 1.6+ this
+      // exercises the full stamped wire path — emission AND enforcement on,
+      // with the mining targets and required cost lowered to match the
+      // Python side's 16.0 (with RNS 1.6.2 enforcement on, an announce
+      // stamped below the required value is dropped). Against pre-1.6
+      // Pythons (CI's 1.5.4) both are off: the crew's announces and link
+      // requests carry no stamps at all, and an enforcing plugin rejects
+      // every one of them ("Announce carries no stamp — enforcing,
+      // rejecting") — the mixed-version blackhole the enforcement opt-out
+      // exists for.
       stamps: {
         generation: pythonStamps,
-        destination_value: 16,
-        required_value: 16,
+        enforce: pythonStamps,
+        ...(pythonStamps ? { destination_value: 16, required_value: 16 } : {}),
       },
       messaging: {
         send_alerts: true,

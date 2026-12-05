@@ -21,8 +21,10 @@ jobs:
       - run: npm install
       - name: Install Python RNS/LXMF for the interop smoketest
         # Deliberately pinned (see test.yml): the release gate must exercise
-        # the crew-delivery path against the same Python stack the boat runs.
-        run: python3 -m pip install --user --break-system-packages rns==1.5.4 lxmf==1.0.1
+        # the crew-delivery path against the current mesh — the enforced
+        # stamped wire path RNS 1.6.2 introduced. 1.6.2 is the validated
+        # floor; newer releases flow in automatically.
+        run: python3 -m pip install --user --break-system-packages "rns>=1.6.2" "lxmf>=1.0.1"
       - run: npm test
 
   publish-npm:
